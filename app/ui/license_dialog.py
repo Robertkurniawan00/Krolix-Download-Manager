@@ -92,7 +92,7 @@ class LicenseRegistrationDialog(QDialog):
         lbl_title = QLabel()
         if info["is_full"]:
             lbl_title.setText("Informasi Lisensi Produk")
-            self.lbl_subtitle = QLabel("Aplikasi telah terdaftar dengan lisensi resmi yang sah.")
+            self.lbl_subtitle = QLabel("Aplikasi aktif dalam mode Full Version permanen.")
             sub_color = "#c084fc" if info["is_master"] else "#10b981"
         else:
             lbl_title.setText("Aktivasi Lisensi Produk")
@@ -197,17 +197,17 @@ class LicenseRegistrationDialog(QDialog):
             grid.addWidget(value_widget, row_idx, 1)
 
         # 1. Registered Name
-        lbl_name = QLabel(info.get("registered_name", "Licensed User"))
+        lbl_name = QLabel(info.get("registered_name", "Krolix Full Version"))
         lbl_name.setStyleSheet("color: #f8fafc; font-size: 12px; font-weight: 600;")
         add_row(0, "Pemilik Lisensi", lbl_name)
 
         # 2. Email
-        lbl_email = QLabel(info.get("registered_email", "-"))
+        lbl_email = QLabel(info.get("registered_email") or "Lisensi Lokal Permanen")
         lbl_email.setStyleSheet("color: #cbd5e1; font-size: 12px;")
-        add_row(1, "Email Terdaftar", lbl_email)
+        add_row(1, "Status Email", lbl_email)
 
         # 3. Serial Key (Clean Consolas chip)
-        lbl_serial = QLabel(info.get("serial_masked", "-"))
+        lbl_serial = QLabel(info.get("serial_masked") or "AKTIF PERMANEN (FULL VERSION)")
         lbl_serial.setStyleSheet("""
             QLabel {
                 font-family: Consolas, monospace;
@@ -245,27 +245,6 @@ class LicenseRegistrationDialog(QDialog):
         # Bottom Button Row (Clean & discrete)
         btn_row = QHBoxLayout()
         btn_row.setContentsMargins(0, 4, 0, 0)
-
-        # Subtle deactivation link instead of big red button
-        btn_unreg = QPushButton("Cabut Lisensi dari Perangkat Ini...")
-        btn_unreg.setStyleSheet("""
-            QPushButton {
-                background: transparent;
-                color: #64748b;
-                border: none;
-                font-size: 11px;
-                text-decoration: underline;
-                padding: 0;
-            }
-            QPushButton:hover {
-                color: #f43f5e;
-            }
-        """)
-        btn_unreg.setCursor(Qt.CursorShape.PointingHandCursor)
-        btn_unreg.setToolTip("Cabut aktivasi lisensi dari komputer ini jika ingin memindahkan ke komputer lain.")
-        btn_unreg.clicked.connect(self._do_unregister)
-        btn_row.addWidget(btn_unreg)
-
         btn_row.addStretch()
 
         btn_close = QPushButton("Tutup")

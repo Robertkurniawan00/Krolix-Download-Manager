@@ -14,13 +14,14 @@ class MediaAnalyzerWorker(QObject):
     finished = pyqtSignal(dict)
     error = pyqtSignal(str)
 
-    def __init__(self, url: str):
+    def __init__(self, url: str, headers: dict = None):
         super().__init__()
         self.url = url
+        self.headers = headers
 
     def run(self):
         try:
-            info, err = MediaGrabber.get_media_info(self.url)
+            info, err = MediaGrabber.get_media_info(self.url, headers=self.headers)
             if info:
                 self.finished.emit(info)
             else:
@@ -29,7 +30,7 @@ class MediaAnalyzerWorker(QObject):
             self.error.emit(str(e))
 
 class MediaDialog(QDialog):
-    def __init__(self, default_url: str = "", parent=None):
+    def __init__(self, default_url: str = "", parent=None, headers: dict = None):
         super().__init__(parent)
         self.setWindowTitle("Media Grabber")
         self.setWindowFlags(
@@ -42,6 +43,7 @@ class MediaDialog(QDialog):
         apply_windows_dark_titlebar(self)
         self.selected_format = None
         self.media_info = None
+        self.headers = dict(headers) if isinstance(headers, dict) else None
 
         self._setup_ui(default_url)
 
@@ -238,7 +240,7 @@ class MediaDialog(QDialog):
         self.chk_include_audio.setVisible(False)
         self.lbl_note.setVisible(False)
 
-        worker = MediaAnalyzerWorker(url)
+        worker = MediaAnalyzerWorker(url, headers=self.headers)
         thread = threading.Thread(target=worker.run, daemon=True)
         worker.finished.connect(self._on_analyzed)
         worker.error.connect(self._on_error)

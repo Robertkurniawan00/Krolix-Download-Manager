@@ -563,6 +563,11 @@ class HLSInspector:
         if not content or "#EXTM3U" not in content:
             return {"success": False, "error": "Not a valid M3U8 playlist"}
 
+        if "#EXT-X-STREAM-INF" not in content:
+            is_ad_url = any(p in effective_url.lower() for p in ("/cpa/", "/advert/", "/mouflon-advert/"))
+            if is_ad_url or "#EXT-X-MOUFLON-ADVERT" in content:
+                return {"success": False, "error": "Stream iklan (/cpa/ / advert) terdeteksi, bukan siaran langsung."}
+
         HLSInspector.cache_playlist(url, content)
         HLSInspector.cache_playlist(effective_url, content)
 
@@ -3192,7 +3197,7 @@ class HLSWorker(threading.Thread):
                     current_key = None
             elif line.startswith("#EXT-X-MOUFLON:"):
                 parts_m = line.split(":")
-                if len(parts_m) >= 3:
+                if len(parts_m) >= 3 and parts_m[1].strip().upper() in ("FILE", "URI"):
                     pending_mouflon = ":".join(parts_m[2:])
             elif line.startswith("#EXT-X-PART:"):
                 m_part_uri = re.search(r'URI="([^"]+)"', line)
@@ -3460,6 +3465,143 @@ class HLSWorker(threading.Thread):
         print(f"[HLSWorker] Preserved 100% captured raw video data ({os.path.getsize(self.target_path)} bytes) as {safe_target}.")
         return os.path.exists(self.target_path) and os.path.getsize(self.target_path) > 1024
 
+    @staticmethod
+    def _is_ad_playlist_url(url: str) -> bool:
+        u = (url or "").lower()
+        return any(p in u for p in ("/cpa/", "/advert/", "/mouflon-advert/"))
+
+    def _recover_real_live_stream_url(self, bad_url: str) -> Tuple[Optional[str], str]:
+        """
+        Attempts to recover a genuine non-ad live stream URL when the initial URL is an ad
+        (/cpa/, /advert/, #EXT-X-MOUFLON-ADVERT) or stops delivering playable segments.
+        Checks fallback_urls, master_url, and page_url/Referer via MediaGrabber.
+        """
+        candidates = []
+        if self.headers:
+            fb_urls = self.headers.get("fallback_urls")
+            if isinstance(fb_urls, list):
+                candidates.extend(fb_urls)
+            elif isinstance(fb_urls, str) and fb_urls:
+                candidates.extend([x.strip() for x in fb_urls.split("|||") if x.strip()])
+            m_u = self.headers.get("master_url")
+            if m_u:
+                candidates.append(m_u)
+
+        for cand in candidates:
+            if not cand or cand == bad_url or self._is_ad_playlist_url(cand):
+                continue
+            try:
+                raw_b, eff_c = self._fetch_url_with_info(cand, timeout=10, bypass_cache=True)
+                txt = raw_b.decode("utf-8", errors="ignore")
+                if "#EXTM3U" in txt and "#EXT-X-MOUFLON-ADVERT" not in txt and not self._is_ad_playlist_url(eff_c):
+                    return eff_c, txt
+            except Exception:
+                continue
+
+        # Try resolving directly from the original model/channel webpage (e.g. stripchat.com/Saomm001)
+        page_ctx = ""
+        if self.headers:
+            page_ctx = self.headers.get("page_url") or self.headers.get("Referer") or self.headers.get("referer") or ""
+        page_path = urllib.parse.urlsplit(page_ctx).path.strip("/") if page_ctx else ""
+        if page_ctx and page_path and not self._is_ad_playlist_url(page_ctx) and ".m3u8" not in page_ctx.lower():
+            try:
+                from .media_grabber import MediaGrabber
+                info, _ = MediaGrabber.get_media_info(page_ctx, headers=self.headers)
+                if info and info.get("formats"):
+                    for fmt in info["formats"]:
+                        f_url = fmt.get("url") or ""
+                        if not f_url or self._is_ad_playlist_url(f_url):
+                            continue
+                        if ".m3u8" in f_url.lower() or fmt.get("is_live"):
+                            try:
+                                raw_b, eff_c = self._fetch_url_with_info(f_url, timeout=10, bypass_cache=True)
+                                txt = raw_b.decode("utf-8", errors="ignore")
+                                if "#EXTM3U" in txt and "#EXT-X-MOUFLON-ADVERT" not in txt and not self._is_ad_playlist_url(eff_c):
+                                    return eff_c, txt
+                            except Exception:
+                                continue
+            except Exception:
+                pass
+
+        return None, ""
+
+    def _resolve_live_master_playlist(
+        self,
+        master_url: str,
+        playlist_text: str,
+        live_audio_url: Optional[str],
+    ) -> Tuple[str, str, Optional[str]]:
+        """Resolves a live #EXT-X-STREAM-INF master playlist to its best working variant media playlist."""
+        if "#EXT-X-STREAM-INF" not in (playlist_text or ""):
+            return master_url, playlist_text, live_audio_url
+
+        variants = []
+        audio_renditions = {}
+        lines = playlist_text.splitlines()
+        for i, l in enumerate(lines):
+            l_s = l.strip()
+            if l_s.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in l_s:
+                m_gid = re.search(r'GROUP-ID="([^"]+)"', l_s)
+                m_uri = re.search(r'URI="([^"]+)"', l_s)
+                if m_gid and m_uri:
+                    a_rend_url = self._resolve_url(master_url, m_uri.group(1))
+                    if "?" not in a_rend_url and "?" in master_url:
+                        a_rend_url = f"{a_rend_url}?{ urllib.parse.urlsplit(master_url).query }"
+                    audio_renditions[m_gid.group(1)] = a_rend_url
+            elif l_s.startswith("#EXT-X-STREAM-INF"):
+                bw = 0
+                width = 0
+                height = 0
+                m_bw = re.search(r'AVERAGE-BANDWIDTH=(\d+)', l_s) or re.search(r'BANDWIDTH=(\d+)', l_s)
+                if m_bw:
+                    bw = int(m_bw.group(1))
+                m_res = re.search(r'RESOLUTION=(\d+)x(\d+)', l_s)
+                if m_res:
+                    width = int(m_res.group(1))
+                    height = int(m_res.group(2))
+                m_ag = re.search(r'AUDIO="([^"]+)"', l_s)
+                ag = m_ag.group(1) if m_ag else None
+                for nxt in range(i + 1, len(lines)):
+                    cand = lines[nxt].strip()
+                    if cand and not cand.startswith("#"):
+                        v_url = self._resolve_url(master_url, cand)
+                        if "?" not in v_url and "?" in master_url:
+                            v_url = f"{v_url}?{ urllib.parse.urlsplit(master_url).query }"
+                        if any(d in v_url.lower() for d in ("doppiocdn", "stripcdn", "stripchat")) and "pkey=" not in v_url.lower():
+                            sep = "&" if "?" in v_url else "?"
+                            v_url = f"{v_url}{sep}pkey=B0p93vi8Uj6AYyZb"
+                        if not self._is_ad_playlist_url(v_url):
+                            variants.append((width, height, bw, v_url, ag))
+                        break
+
+        if variants:
+            variants.sort(
+                key=lambda x: (
+                    (x[0] * x[1]) if (x[0] and x[1]) else (x[1] * 1000),
+                    x[2]
+                ),
+                reverse=True
+            )
+            target_res = (self.headers.get("resolution") or "") if self.headers else ""
+            if target_res:
+                for idx_v, (w_val, h_val, bw_val, cand_url, ag_id) in enumerate(variants):
+                    if f"{h_val}" in target_res or (w_val and f"{w_val}" in target_res):
+                        chosen_item = variants.pop(idx_v)
+                        variants.insert(0, chosen_item)
+                        break
+
+            for w_val, h_val, bw_val, cand_url, ag_id in variants:
+                try:
+                    v_bytes, v_eff = self._fetch_url_with_info(cand_url, timeout=10, bypass_cache=True)
+                    v_txt = v_bytes.decode("utf-8", errors="ignore")
+                    if "#EXTM3U" in v_txt and "#EXT-X-MOUFLON-ADVERT" not in v_txt:
+                        matched_a = audio_renditions.get(ag_id) or (list(audio_renditions.values())[0] if audio_renditions else live_audio_url)
+                        return v_eff, v_txt, matched_a
+                except Exception:
+                    continue
+
+        return master_url, playlist_text, live_audio_url
+
     def _run_as_live_stream(self) -> bool:
         """
         Production-Grade Continuous Live Stream Recorder with DPI-Bypass & Lossless MP4/WebM Remuxing.
@@ -3505,7 +3647,7 @@ class HLSWorker(threading.Thread):
             # Step 2: Fetch playlist & resolve Master Playlist -> Variant Media Playlist
             master_hint = self.headers.get("master_url") if self.headers else None
             audio_hint = self.headers.get("audio_url") if self.headers else None
-            if master_hint:
+            if master_hint and not self._is_ad_playlist_url(master_hint):
                 live_url = master_hint
             live_audio_url = audio_hint
 
@@ -3515,92 +3657,62 @@ class HLSWorker(threading.Thread):
             live_media_url = live_url
             initial_playlist_text = ""
 
-            try:
-                raw_bytes, eff_url = self._fetch_url_with_info(live_url, timeout=12, bypass_cache=True)
-                initial_playlist_text = raw_bytes.decode("utf-8", errors="ignore")
-                live_media_url = eff_url
-            except Exception as e_init:
-                fb = self._resolve_working_fallback_stream()
-                if fb:
-                    live_media_url = fb
-                    self.url = fb
-                    raw_bytes, eff_url = self._fetch_url_with_info(fb, timeout=12, bypass_cache=True)
+            if self._is_ad_playlist_url(live_url):
+                rec_u, rec_txt = self._recover_real_live_stream_url(live_url)
+                if rec_u:
+                    live_url = rec_u
+                    live_media_url = rec_u
+                    initial_playlist_text = rec_txt
+                    self.url = rec_u
+                    self._update_task_url(rec_u)
+                else:
+                    self._last_error = (
+                        "URL yang tertangkap adalah stream iklan preroll (/cpa/), bukan siaran langsung model. "
+                        "Muat ulang ekstensi & halaman browser lalu rekam ulang saat siaran model diputar."
+                    )
+                    return False
+
+            if not initial_playlist_text:
+                try:
+                    raw_bytes, eff_url = self._fetch_url_with_info(live_url, timeout=12, bypass_cache=True)
                     initial_playlist_text = raw_bytes.decode("utf-8", errors="ignore")
                     live_media_url = eff_url
-                else:
-                    print(f"[HLSWorker] Initial live playlist fetch failed ({e_init}), trying FFmpeg fallback...")
+                except Exception as e_init:
+                    fb = self._resolve_working_fallback_stream()
+                    if fb and not self._is_ad_playlist_url(fb):
+                        live_media_url = fb
+                        self.url = fb
+                        raw_bytes, eff_url = self._fetch_url_with_info(fb, timeout=12, bypass_cache=True)
+                        initial_playlist_text = raw_bytes.decode("utf-8", errors="ignore")
+                        live_media_url = eff_url
+                    else:
+                        rec_u, rec_txt = self._recover_real_live_stream_url(live_url)
+                        if rec_u:
+                            live_media_url = rec_u
+                            initial_playlist_text = rec_txt
+                            self.url = rec_u
+                            self._update_task_url(rec_u)
+                        else:
+                            print(f"[HLSWorker] Initial live playlist fetch failed ({e_init}), trying FFmpeg fallback...")
+
+            if "#EXT-X-MOUFLON-ADVERT" in initial_playlist_text or self._is_ad_playlist_url(live_media_url):
+                rec_u, rec_txt = self._recover_real_live_stream_url(live_media_url)
+                if rec_u:
+                    live_media_url = rec_u
+                    initial_playlist_text = rec_txt
+                    self.url = rec_u
+                    self._update_task_url(rec_u)
+                elif self._is_ad_playlist_url(live_media_url):
+                    self._last_error = (
+                        "URL yang tertangkap adalah stream iklan preroll (/cpa/), bukan siaran langsung model. "
+                        "Muat ulang ekstensi & halaman browser lalu rekam ulang saat siaran model diputar."
+                    )
+                    return False
 
             if "#EXT-X-STREAM-INF" in initial_playlist_text:
-                variants = []
-                audio_renditions = {}
-                lines = initial_playlist_text.splitlines()
-                for i, l in enumerate(lines):
-                    l_s = l.strip()
-                    if l_s.startswith("#EXT-X-MEDIA:") and "TYPE=AUDIO" in l_s:
-                        m_gid = re.search(r'GROUP-ID="([^"]+)"', l_s)
-                        m_uri = re.search(r'URI="([^"]+)"', l_s)
-                        if m_gid and m_uri:
-                            a_rend_url = self._resolve_url(live_media_url, m_uri.group(1))
-                            if "?" not in a_rend_url and "?" in live_media_url:
-                                a_rend_url = f"{a_rend_url}?{ urllib.parse.urlsplit(live_media_url).query }"
-                            audio_renditions[m_gid.group(1)] = a_rend_url
-                    elif l_s.startswith("#EXT-X-STREAM-INF"):
-                        bw = 0
-                        width = 0
-                        height = 0
-                        m_bw = re.search(r'AVERAGE-BANDWIDTH=(\d+)', l_s) or re.search(r'BANDWIDTH=(\d+)', l_s)
-                        if m_bw:
-                            bw = int(m_bw.group(1))
-                        m_res = re.search(r'RESOLUTION=(\d+)x(\d+)', l_s)
-                        if m_res:
-                            width = int(m_res.group(1))
-                            height = int(m_res.group(2))
-                        m_ag = re.search(r'AUDIO="([^"]+)"', l_s)
-                        ag = m_ag.group(1) if m_ag else None
-                        for nxt in range(i + 1, len(lines)):
-                            cand = lines[nxt].strip()
-                            if cand and not cand.startswith("#"):
-                                v_url = self._resolve_url(live_media_url, cand)
-                                # Inherit master query params if variant has none
-                                if "?" not in v_url and "?" in live_media_url:
-                                    v_url = f"{v_url}?{ urllib.parse.urlsplit(live_media_url).query }"
-                                if any(d in v_url.lower() for d in ("doppiocdn", "stripcdn", "stripchat")) and "pkey=" not in v_url.lower():
-                                    sep = "&" if "?" in v_url else "?"
-                                    v_url = f"{v_url}{sep}pkey=B0p93vi8Uj6AYyZb"
-                                variants.append((width, height, bw, v_url, ag))
-                                break
-
-                if variants:
-                    # Sort variants by total pixel count descending, then bandwidth descending
-                    variants.sort(
-                        key=lambda x: (
-                            (x[0] * x[1]) if (x[0] and x[1]) else (x[1] * 1000),
-                            x[2]
-                        ),
-                        reverse=True
-                    )
-                    # Check if user requested specific resolution
-                    target_res = (self.headers.get("resolution") or "") if self.headers else ""
-                    if target_res:
-                        for idx_v, (w_val, h_val, bw_val, cand_url, ag_id) in enumerate(variants):
-                            if f"{h_val}" in target_res or (w_val and f"{w_val}" in target_res):
-                                chosen_item = variants.pop(idx_v)
-                                variants.insert(0, chosen_item)
-                                break
-
-                    for w_val, h_val, bw_val, cand_url, ag_id in variants:
-                        try:
-                            v_bytes, v_eff = self._fetch_url_with_info(cand_url, timeout=10, bypass_cache=True)
-                            v_txt = v_bytes.decode("utf-8", errors="ignore")
-                            if "#EXTM3U" in v_txt:
-                                live_media_url = v_eff
-                                initial_playlist_text = v_txt
-                                matched_a = audio_renditions.get(ag_id) or (list(audio_renditions.values())[0] if audio_renditions else None)
-                                if matched_a:
-                                    live_audio_url = matched_a
-                                break
-                        except Exception:
-                            continue
+                live_media_url, initial_playlist_text, live_audio_url = self._resolve_live_master_playlist(
+                    live_media_url, initial_playlist_text, live_audio_url
+                )
 
             if any(d in live_media_url.lower() for d in ("doppiocdn", "stripcdn", "stripchat")) and "pkey=" not in live_media_url.lower():
                 sep = "&" if "?" in live_media_url else "?"
@@ -3613,6 +3725,8 @@ class HLSWorker(threading.Thread):
                 downloaded_inits = set()
                 key_cache: Dict[str, bytes] = {}
                 consecutive_errors = 0
+                ad_only_polls = 0
+                empty_seg_batches = 0
                 is_first_poll = True
 
                 with open(raw_video_path, "wb") as f_video, open(concat_list_path, "w", encoding="utf-8") as f_concat:
@@ -3637,9 +3751,35 @@ class HLSWorker(threading.Thread):
                                 parsed = self._parse_live_m3u8(pl_text, live_media_url)
                                 consecutive_errors = 0
 
-                                if parsed.get("is_ad"):
+                                if parsed.get("is_ad") and not parsed.get("segments"):
+                                    ad_only_polls += 1
                                     if self.segment_slots:
                                         self.segment_slots[0].status = "Menunggu siaran langsung..."
+                                    if self._is_ad_playlist_url(live_media_url) or ad_only_polls >= 3:
+                                        rec_u, rec_txt = self._recover_real_live_stream_url(live_media_url)
+                                        if rec_u:
+                                            if "#EXT-X-STREAM-INF" in rec_txt:
+                                                rec_u, rec_txt, live_audio_url = self._resolve_live_master_playlist(
+                                                    rec_u, rec_txt, live_audio_url
+                                                )
+                                            live_media_url = rec_u
+                                            initial_playlist_text = rec_txt
+                                            self.url = rec_u
+                                            self._update_task_url(rec_u)
+                                            seen_segments.clear()
+                                            seen_order.clear()
+                                            downloaded_inits.clear()
+                                            is_first_poll = True
+                                            ad_only_polls = 0
+                                            continue
+                                    if (self._is_ad_playlist_url(live_media_url) or ad_only_polls >= 6) and self._downloaded_bytes == 0:
+                                        self._last_error = (
+                                            "Stream iklan (/cpa/ / preroll) terdeteksi tanpa siaran model. "
+                                            "Muat ulang ekstensi & halaman browser lalu rekam ulang saat siaran model berjalan."
+                                        )
+                                        break
+                                else:
+                                    ad_only_polls = 0
 
                                 # 3a. Download fMP4 Initialization Segment (#EXT-X-MAP) if present
                                 init_u = parsed.get("init_url")
@@ -3721,11 +3861,13 @@ class HLSWorker(threading.Thread):
                                         with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as pool:
                                             batch_results = list(pool.map(_fetch_one_live_seg, new_segs))
 
+                                    batch_bytes = 0
                                     for seg, seg_bytes in batch_results:
                                         if self._should_stop_live():
                                             break
                                         if not seg_bytes:
                                             continue
+                                        batch_bytes += len(seg_bytes)
 
                                         try:
                                             if self.speed_limiter and self.speed_limiter.is_enabled:
@@ -3769,6 +3911,34 @@ class HLSWorker(threading.Thread):
                                         except Exception as e_seg:
                                             print(f"[HLSWorker] Live segment write warning: {e_seg}")
                                             continue
+
+                                    if batch_bytes > 0:
+                                        empty_seg_batches = 0
+                                    elif self._downloaded_bytes == 0:
+                                        empty_seg_batches += 1
+                                        if empty_seg_batches == 5:
+                                            rec_u, rec_txt = self._recover_real_live_stream_url(live_media_url)
+                                            if rec_u:
+                                                if "#EXT-X-STREAM-INF" in rec_txt:
+                                                    rec_u, rec_txt, live_audio_url = self._resolve_live_master_playlist(
+                                                        rec_u, rec_txt, live_audio_url
+                                                    )
+                                                live_media_url = rec_u
+                                                initial_playlist_text = rec_txt
+                                                self.url = rec_u
+                                                self._update_task_url(rec_u)
+                                                seen_segments.clear()
+                                                seen_order.clear()
+                                                downloaded_inits.clear()
+                                                is_first_poll = True
+                                                empty_seg_batches = 0
+                                                continue
+                                        elif empty_seg_batches >= 10:
+                                            self._last_error = (
+                                                "Siaran live terdeteksi tetapi seluruh segmen gagal diunduh (0 B). "
+                                                "Muat ulang halaman browser dan rekam ulang untuk menyegarkan token stream."
+                                            )
+                                            break
                                 # 3c. Poll separate audio rendition if present
                                 if f_audio and live_audio_url and not self._should_stop_live():
                                     try:
@@ -3830,6 +4000,8 @@ class HLSWorker(threading.Thread):
                         return True
 
             # Step 4: Fallback to Direct FFmpeg Live Capture if non-HLS or 0 bytes recorded
+            if self._is_ad_playlist_url(live_media_url) or self._last_error:
+                return False
             ffmpeg_bin = AudioMuxer.get_ffmpeg_path()
             if not ffmpeg_bin or self._should_stop_live():
                 return False

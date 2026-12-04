@@ -217,6 +217,10 @@
   function isAdPayloadText(text) {
     if (!text || typeof text !== "string") return false;
     const t = text.slice(0, 5000).toLowerCase();
+    // Stripchat Mouflon promotional / CPA advert streams
+    if (t.includes("#ext-x-mouflon-advert")) {
+      return true;
+    }
     // VAST XML signatures
     if (
       t.includes("<vast") ||
@@ -248,6 +252,14 @@
     const u = (url || "").toLowerCase();
     const n = (name || "").toLowerCase();
     const full = u + " " + n;
+
+    // 0. Stripchat CPA / promo / advert playlists
+    if (u.includes("/cpa/") || u.includes("/advert/") || u.includes("/mouflon-advert/")) {
+      return true;
+    }
+    if (payload && payload.m3u8Content && String(payload.m3u8Content).toLowerCase().includes("#ext-x-mouflon-advert")) {
+      return true;
+    }
 
     // 1. Blurred, thumbnail previews, teaser loops, storyboard video streams
     if (JUNK_PREVIEW_PATTERNS.some((p) => full.includes(p))) {
@@ -551,8 +563,9 @@
   }
 
   // 1. Hook window.fetch
-  if (typeof window.fetch === "function") {
-    const origFetch = window.fetch;
+  const nativeFetch = (typeof window.fetch === "function") ? window.fetch.bind(window) : null;
+  if (nativeFetch) {
+    const origFetch = nativeFetch;
     window.fetch = async function (...args) {
       try {
         const input = args[0];
@@ -716,4 +729,145 @@
       return origSetAttr.apply(this, arguments);
     };
   } catch (e) {}
+
+  // 5. Stripchat authenticated page-context HLS fallback (handles WebRTC playback & SPA navigation without 503)
+  const IS_TOP_STRIPCHAT = (window === window.top) && /\bstripchat\.(?:com|org|me|live|global)\b/i.test(window.location.hostname || "");
+  if (IS_TOP_STRIPCHAT && nativeFetch) {
+    let lastProbedStripchatPath = "";
+    let stripchatProbeInFlight = false;
+
+    const getStripchatUsername = () => {
+      const m = (window.location.pathname || "").match(/^\/(?:b\/)?([a-zA-Z0-9_\-@]+)/);
+      if (!m || !m[1]) return "";
+      const slug = m[1].toLowerCase();
+      if (["tags", "auth", "accounts", "terms", "privacy", "categories", "login", "signup", "api", "girls", "couples", "men", "trans"].includes(slug)) {
+        return "";
+      }
+      return m[1];
+    };
+
+    const hasCapturedHlsForCurrentPage = () => {
+      for (const u of capturedUrls) {
+        if (u && u.toLowerCase().includes(".m3u8")) return true;
+      }
+      return false;
+    };
+
+    const collectStripchatPkeyFromPerf = () => {
+      try {
+        const entries = performance.getEntriesByType("resource") || [];
+        for (const e of entries) {
+          if (e && e.name && e.name.includes(".m3u8") && e.name.includes("pkey=")) {
+            const qIdx = e.name.indexOf("?");
+            if (qIdx >= 0) return e.name.slice(qIdx + 1);
+          }
+        }
+      } catch (e) {}
+      return "";
+    };
+
+    const probeStripchatPageState = async () => {
+      const curPath = window.location.pathname || "/";
+      if (stripchatProbeInFlight || curPath === lastProbedStripchatPath) return;
+      const username = getStripchatUsername();
+      if (!username) return;
+      if (hasCapturedHlsForCurrentPage()) {
+        lastProbedStripchatPath = curPath;
+        return;
+      }
+
+      stripchatProbeInFlight = true;
+      try {
+        let state = null;
+        try {
+          state = window.__PRELOADED_STATE__ || null;
+        } catch (e) {}
+
+        let camData = null;
+        try {
+          const apiResp = await nativeFetch(`/api/front/v2/models/username/${encodeURIComponent(username)}/cam`, {
+            method: "GET",
+            credentials: "include",
+            headers: { "Accept": "application/json, text/plain, */*" }
+          });
+          if (apiResp && apiResp.ok) {
+            camData = await apiResp.json();
+          }
+        } catch (e) {}
+
+        const userObj = (camData && (camData.user?.user || camData.user)) || (state && state.viewCam?.model) || {};
+        const camObj = (camData && camData.cam) || {};
+        const showObj = (camData && camData.cam?.show) || (state && state.viewCam?.show) || null;
+        const status = String(userObj.status || "").toLowerCase();
+        const isLive = Boolean(userObj.isLive || status === "public" || camObj.isCamAvailable);
+        const isPrivate = Boolean(
+          (showObj && typeof showObj === "object" && !showObj.endedAt && ["private", "groupshow", "p2p", "ticket"].includes(String(showObj.mode || "").toLowerCase())) ||
+          ["private", "p2p", "group"].includes(status)
+        );
+        if (!isLive || isPrivate) {
+          lastProbedStripchatPath = curPath;
+          return;
+        }
+
+        const streamId = camObj.streamName || userObj.id || (state && state.viewCam?.model?.id);
+        if (!streamId) return;
+
+        const hosts = [];
+        const addHost = (h) => {
+          if (h && typeof h === "string") {
+            const clean = h.replace(/^https?:\/\//i, "").replace(/^edge-hls\./i, "").split("/")[0].trim();
+            if (clean && !hosts.includes(clean)) hosts.push(clean);
+          }
+        };
+
+        const cfgV3 = (state && state.configV3) || {};
+        const initCommon = cfgV3.initialCommon || {};
+        addHost(initCommon.hlsStreamHost);
+        addHost(initCommon.defaultHlsStreamHost);
+        if (initCommon.hlsStreamHosts && typeof initCommon.hlsStreamHosts === "object") {
+          Object.values(initCommon.hlsStreamHosts).forEach(addHost);
+        }
+        const fallbackList = cfgV3.static?.featureSettings?.hlsFallback?.fallbackDomains || state?.featuresConfig?.features?.hlsFallback?.fallbackDomains || [];
+        if (Array.isArray(fallbackList)) fallbackList.forEach(addHost);
+        ["doppiocdn.live", "doppiocdn.media", "doppiocdn.com", "doppiocdn.net", "doppiocdn.org"].forEach(addHost);
+
+        const existingQuery = collectStripchatPkeyFromPerf();
+        const queryCandidates = existingQuery ? [existingQuery] : ["psch=v1&pkey=B0p93vi8Uj6AYyZb", "pkey=B0p93vi8Uj6AYyZb", ""];
+
+        for (const host of hosts.slice(0, 5)) {
+          for (const qs of queryCandidates) {
+            const candUrl = `https://edge-hls.${host}/hls/${streamId}/master/${streamId}_auto.m3u8${qs ? "?" + qs : ""}`;
+            try {
+              const r = await nativeFetch(candUrl, { method: "GET" });
+              if (r && r.ok) {
+                const txt = await r.text();
+                if (txt && txt.includes("#EXTM3U") && !txt.includes("#EXT-X-MOUFLON-ADVERT")) {
+                  emitMediaDetected(candUrl, { type: "hls", mime: "application/vnd.apple.mpegurl", m3u8Content: txt });
+                  lastProbedStripchatPath = curPath;
+                  return;
+                }
+              }
+            } catch (e) {}
+          }
+        }
+      } catch (e) {
+      } finally {
+        stripchatProbeInFlight = false;
+      }
+    };
+
+    let prevPathname = window.location.pathname || "/";
+    setTimeout(probeStripchatPageState, 2200);
+    setInterval(() => {
+      const curPath = window.location.pathname || "/";
+      if (curPath !== prevPathname) {
+        prevPathname = curPath;
+        capturedUrls.clear();
+        lastProbedStripchatPath = "";
+        setTimeout(probeStripchatPageState, 1800);
+      } else if (!hasCapturedHlsForCurrentPage() && curPath !== lastProbedStripchatPath) {
+        probeStripchatPageState();
+      }
+    }, 3500);
+  }
 })();

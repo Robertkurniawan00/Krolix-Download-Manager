@@ -52,8 +52,9 @@ class AddDownloadDialog(QDialog):
         self.result_task = None
         self.start_immediately = True
         self.initial_filename = initial_filename
-        self.initial_filesize = initial_filesize
-        self.probed_size = initial_filesize
+        safe_fs = int(initial_filesize) if isinstance(initial_filesize, (int, float)) and initial_filesize > 0 else -1
+        self.initial_filesize = safe_fs
+        self.probed_size = safe_fs
         self.initial_description = initial_description or ""
         self.selected_torrent_files = None
         self.direct_url = None
@@ -64,7 +65,7 @@ class AddDownloadDialog(QDialog):
             else False
         )
         self.current_resolution = initial_resolution or ""
-        self.current_bitrate = initial_bitrate or 0
+        self.current_bitrate = int(initial_bitrate) if isinstance(initial_bitrate, (int, float)) and initial_bitrate > 0 else 0
         self.variants = variants or []
         from ..core.link_resolver import CloudLinkResolver
         if initial_url:
@@ -135,8 +136,8 @@ class AddDownloadDialog(QDialog):
         elif is_hls:
             self.lbl_probe_status.setText("● HLS Stream Detected")
             self.lbl_probe_status.setStyleSheet("color: #10b981; font-size: 11px; font-weight: 600;")
-            if initial_filesize > 0:
-                self.lbl_probe_size.setText(f"Size: <b style='color: #f1f5f9;'>~{format_bytes(initial_filesize)}</b>")
+            if self.initial_filesize > 0:
+                self.lbl_probe_size.setText(f"Size: <b style='color: #f1f5f9;'>~{format_bytes(self.initial_filesize)}</b>")
             else:
                 self.lbl_probe_size.setText("Size: <b style='color: #cbd5e1;'>Auto Convert to MP4</b>")
             self.lbl_probe_resume.setText("Resume: <span style='background-color: rgba(16,185,129,0.2); color: #34d399; padding: 2px 6px; border-radius: 3px; font-weight: 600;'>Yes</span>")
@@ -150,8 +151,8 @@ class AddDownloadDialog(QDialog):
             idx = self.cmb_cat.findText("Video")
             if idx >= 0:
                 self.cmb_cat.setCurrentIndex(idx)
-        elif initial_filesize > 0:
-            size_str = format_bytes(initial_filesize)
+        elif self.initial_filesize > 0:
+            size_str = format_bytes(self.initial_filesize)
             self.lbl_probe_status.setText("● Server Connected")
             self.lbl_probe_status.setStyleSheet("color: #10b981; font-size: 11px; font-weight: 600;")
             self.lbl_probe_size.setText(f"Size: <b style='color: #f1f5f9;'>{size_str}</b>")
@@ -888,8 +889,9 @@ class AddDownloadDialog(QDialog):
             self.txt_url.setText(new_url)
             self.txt_url.blockSignals(False)
 
-        if v.get("master_url"):
-            self.initial_headers["master_url"] = v["master_url"]
+        master_u = v.get("master_url") or v.get("masterUrl")
+        if master_u:
+            self.initial_headers["master_url"] = master_u
         if v.get("audio_url"):
             self.initial_headers["audio_url"] = v["audio_url"]
         if v.get("resolution"):
@@ -908,9 +910,13 @@ class AddDownloadDialog(QDialog):
                 pass
 
         self.current_resolution = v.get("resolution", "")
-        self.current_bitrate = v.get("bitrate", 0)
-        tb = v.get("total_bytes", v.get("filesize", -1))
-        if tb > 0 and not v.get("is_live"):
+        raw_v_bw = v.get("bitrate", 0)
+        self.current_bitrate = int(raw_v_bw) if isinstance(raw_v_bw, (int, float)) and raw_v_bw > 0 else 0
+        tb = v.get("total_bytes")
+        if tb is None:
+            tb = v.get("filesize", -1)
+        tb = tb if isinstance(tb, (int, float)) else -1
+        if not v.get("is_live") and tb > 0:
             self.initial_filesize = tb
             self.probed_size = tb
             if hasattr(self, "lbl_probe_size"):

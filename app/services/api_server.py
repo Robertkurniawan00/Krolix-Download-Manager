@@ -137,11 +137,11 @@ class ApiHandler(BaseHTTPRequestHandler):
             port_num = self.server.server_address[1] if (self.server and hasattr(self.server, 'server_address')) else 9666
 
             lic_payload = {
-                "is_full": False,
+                "is_full": True,
                 "is_master": False,
-                "status": "trial",
-                "registered_name": "",
-                "tier": "Trial Mode"
+                "status": "full_version",
+                "registered_name": "Krolix Full Version",
+                "tier": "Full Version"
             }
             try:
                 from ..core.license_manager import LicenseManager
@@ -230,9 +230,18 @@ class ApiHandler(BaseHTTPRequestHandler):
 
             from ..core.media_grabber import is_ad_or_junk_media
             if is_ad_or_junk_media(url, safe_filename):
-                self._set_headers(400)
-                self.wfile.write(json.dumps({"success": False, "ok": False, "error": "URL video iklan atau preview diabaikan"}).encode('utf-8'))
-                return
+                has_non_ad_fallback = bool(
+                    data.get('open_grabber')
+                    or data.get('pageUrl') or data.get('page_url') or data.get('referer')
+                    or any(
+                        isinstance(v, dict) and v.get('url') and not is_ad_or_junk_media(str(v.get('url')))
+                        for v in (data.get('variants') or [])
+                    )
+                )
+                if not has_non_ad_fallback:
+                    self._set_headers(400)
+                    self.wfile.write(json.dumps({"success": False, "ok": False, "error": "URL video iklan atau preview diabaikan"}).encode('utf-8'))
+                    return
 
             download_payload = dict(data)
             download_payload['url'] = url
@@ -347,7 +356,14 @@ class ApiHandler(BaseHTTPRequestHandler):
                 return
             try:
                 from ..core.media_grabber import MediaGrabber
-                info, err = MediaGrabber.get_media_info(url)
+                req_headers = dict(data.get('headers') or {}) if isinstance(data.get('headers'), dict) else {}
+                if data.get('referer') and 'Referer' not in req_headers:
+                    req_headers['Referer'] = str(data['referer'])
+                if data.get('user_agent') and 'User-Agent' not in req_headers:
+                    req_headers['User-Agent'] = str(data['user_agent'])
+                if data.get('cookies') and 'Cookie' not in req_headers:
+                    req_headers['Cookie'] = str(data['cookies'])
+                info, err = MediaGrabber.get_media_info(url, headers=req_headers or None)
                 self._set_headers(200)
                 if info:
                     self.wfile.write(json.dumps(info).encode('utf-8'))

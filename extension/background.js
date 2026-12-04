@@ -447,19 +447,12 @@ const AD_DOMAINS_AND_SERVERS = [
   "bidgear.com",
   "coinhive.com",
 
-  // Live Cam Affiliate Widgets & Ad Streams (DoppioCDN / Stripchat / BongaCams / Chaturbate / tsyndicate)
-  "doppiocdn.com",
-  "doppiocdn.net",
-  "doppiocdn.org",
-  "doppiocdn.live",
-  "edge-hls.doppiocdn",
-  "b-hls-",
+  // Live Cam Affiliate Widgets & Ad Streams (BongaCams / tsyndicate / affiliate embeds)
   "strpst.com",
   "xlivrdr.com",
   "tsyndicate.com",
   "realsrv.com",
   "bcrncdn.com",
-  "mmcdn.com",
   "cbjpeg.com",
   "dditscdn.com",
   "wmcdns.com",
@@ -476,7 +469,7 @@ const AD_DOMAINS_AND_SERVERS = [
   "streamate.com",
   "chaturbate.com/affiliates",
   "chaturbate.com/in/",
-  "stripchat.com/checkUrl",
+  "stripchat.com/checkurl",
 
   // Verification & Measurement
   "moatads.com",
@@ -488,21 +481,73 @@ const AD_DOMAINS_AND_SERVERS = [
   "adloox.com"
 ];
 
+// Stream CDNs used by Stripchat & Chaturbate (allowed on their own site, blocked as affiliate ads elsewhere)
+const STRIPCHAT_STREAM_CDN_DOMAINS = [
+  "doppiocdn.com",
+  "doppiocdn.net",
+  "doppiocdn.org",
+  "doppiocdn.live",
+  "doppiocdn.media",
+  "edge-hls.doppiocdn",
+  "b-hls-",
+  "stripcdn.com"
+];
+const CHATURBATE_STREAM_CDN_DOMAINS = [
+  "mmcdn.com"
+];
+
 // 3. Ad URL & Query regex
 const AD_URL_REGEX = /(?:^|[/?&_#.-])(?:vast|vpaid|ima3|imasdk|interactive-media-ads|preroll|midroll|postroll|popunder|interstitial|ad_unit|adunit|ad_banner|ad_video|ad-video|advideo|ad_stream|adstream|ad_system|ad_tag|adtag|video-ad|video_ad|videoad|videoads|advert|advertisement|sponsored|promo_video|promoted|commercial|adformat|ad_format|ad_cpn|ad_type|adurl|ad_network|ad_client|ad_slot|ad_channel|ad_companion|ad_provider)(?:[/?&=_#.-]|$)/i;
 const AD_PATH_REGEX = /\/(?:ads|ad|advert|advertising|banners?|commercials?|promos?|sponsors?)\/(?:video|stream|vast|vpaid|m3u8|mp4|hls|dash|delivery)/i;
 const AD_QUERY_PARAM_REGEX = /[?&](?:adformat|ad_format|ad_type|ad_tag|adtag|ad_id|adurl|ad_network|ad_client|ad_slot|ad_channel|ad_companion|ad_provider|ad_cpn|is_ad|isad|ctas|gvi)=/i;
-// Live-cam widget stream pattern (e.g. 480p.m3u8_270084900, 240p.m3u8_223164248, auto.m3u8_223164248)
-const LIVE_CAM_WIDGET_REGEX = /(?:\b(?:auto|\d{3,4}p)\.m3u8_\d{5,15}|\.m3u8_\d{6,15}(?:$|[?&])|\/hls\/\d{6,12}\/(?:master\/)?\d{6,12}(?:_auto|_\d{3,4}p)?\.m3u8)/i;
+// Live-cam affiliate widget stream patterns (e.g. 480p.m3u8_270084900, auto.m3u8_223164248)
+const AFFILIATE_M3U8_WIDGET_REGEX = /(?:\b(?:auto|\d{3,4}p)\.m3u8_\d{5,15}|\.m3u8_\d{6,15}(?:$|[?&]))/i;
+const CAM_HLS_PATH_REGEX = /\/hls\/\d{6,12}\/(?:master\/)?\d{6,12}(?:_auto|_\d{3,4}p)?\.m3u8/i;
+
+const tabUrlById = new Map();
+
+function isStripchatContext(ctx) {
+  return /\bstripchat\.(?:com|org|me|live|global)\b/i.test(ctx || "");
+}
+
+function isChaturbateContext(ctx) {
+  return /\b(?:chaturbate\.(?:com|eu|global)|cb\.live)\b/i.test(ctx || "");
+}
+
+function getEffectivePageContext(payload) {
+  if (!payload) return "";
+  if (payload.tabUrl) return String(payload.tabUrl);
+  if (payload.pageUrl) return String(payload.pageUrl);
+  if (payload.referer) return String(payload.referer);
+  // Only trust initiator when it is the top-level frame (or frameId unknown) so third-party ad iframes don't bypass
+  if (payload.initiator && (payload.frameId === undefined || payload.frameId === 0)) {
+    return String(payload.initiator);
+  }
+  return "";
+}
 
 function isAdOrJunkMedia(url, name, payload) {
   if (!url) return false;
   const u = (url || "").toLowerCase();
   const n = (name || "").toLowerCase();
   const full = u + " " + n;
+  const pageCtx = getEffectivePageContext(payload).toLowerCase();
+  const onStripchat = isStripchatContext(pageCtx);
+  const onChaturbate = isChaturbateContext(pageCtx);
+
+  // 0a. Stripchat CPA / promo / advert streams
+  if (u.includes("/cpa/") || u.includes("/advert/") || u.includes("/mouflon-advert/")) {
+    return true;
+  }
+  if (payload && payload.m3u8Content && String(payload.m3u8Content).toLowerCase().includes("#ext-x-mouflon-advert")) {
+    return true;
+  }
 
   // 0. Live-cam affiliate widget streams (e.g. 480p.m3u8_270084900, auto.m3u8_223164248)
-  if (LIVE_CAM_WIDGET_REGEX.test(u) || LIVE_CAM_WIDGET_REGEX.test(n) || LIVE_CAM_WIDGET_REGEX.test(full)) {
+  if (AFFILIATE_M3U8_WIDGET_REGEX.test(u) || AFFILIATE_M3U8_WIDGET_REGEX.test(n) || AFFILIATE_M3U8_WIDGET_REGEX.test(full)) {
+    return true;
+  }
+  if (!onStripchat && !onChaturbate && (CAM_HLS_PATH_REGEX.test(u) || CAM_HLS_PATH_REGEX.test(n) || CAM_HLS_PATH_REGEX.test(full))) {
     return true;
   }
 
@@ -514,6 +559,12 @@ function isAdOrJunkMedia(url, name, payload) {
   // 2. Video Advertising Networks & Ad Servers (URL or initiator domain)
   const initiator = (payload && payload.initiator) ? (payload.initiator || "").toLowerCase() : "";
   if (AD_DOMAINS_AND_SERVERS.some((ad) => u.includes(ad) || initiator.includes(ad))) {
+    return true;
+  }
+  if (!onStripchat && STRIPCHAT_STREAM_CDN_DOMAINS.some((cdn) => u.includes(cdn) || initiator.includes(cdn))) {
+    return true;
+  }
+  if (!onChaturbate && CHATURBATE_STREAM_CDN_DOMAINS.some((cdn) => u.includes(cdn) || initiator.includes(cdn))) {
     return true;
   }
 
@@ -613,6 +664,7 @@ async function recordStream(tabId, mediaPayload) {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   tabStreamHistory.delete(tabId);
+  tabUrlById.delete(tabId);
   try {
     if (chrome.storage?.session) {
       const p = chrome.storage.session.remove(`tab_streams_${tabId}`);
@@ -621,8 +673,16 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   } catch (e) {}
 });
 
-chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-  if (changeInfo.status === "loading" && changeInfo.url) {
+chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+  const prevUrl = tabUrlById.get(tabId) || "";
+  const newUrl = changeInfo.url || (tab && tab.url);
+  if (newUrl) {
+    tabUrlById.set(tabId, newUrl);
+  }
+  const prevBase = prevUrl.split("#")[0];
+  const nextBase = (changeInfo.url || "").split("#")[0];
+  const urlChangedInSpa = !!(changeInfo.url && prevBase && nextBase && prevBase !== nextBase);
+  if ((changeInfo.status === "loading" && changeInfo.url) || urlChangedInSpa) {
     tabStreamHistory.delete(tabId);
     try {
       if (chrome.storage?.session) {
@@ -645,8 +705,12 @@ try {
   if (typeof chrome !== "undefined" && chrome?.webRequest?.onBeforeSendHeaders) {
     chrome.webRequest.onBeforeSendHeaders.addListener(
       (details) => {
+        if (details.type === "main_frame" && details.tabId >= 0 && details.url) {
+          tabUrlById.set(details.tabId, details.url);
+        }
         const urlLower = (details.url || "").toLowerCase();
-        if (isAdOrJunkMedia(details.url, "", { initiator: details.initiator || "" })) {
+        const tabUrl = details.tabId >= 0 ? (tabUrlById.get(details.tabId) || "") : "";
+        if (isAdOrJunkMedia(details.url, "", { initiator: details.initiator || "", tabUrl, frameId: details.frameId })) {
           return;
         }
 
@@ -689,12 +753,17 @@ try {
   if (typeof chrome !== "undefined" && chrome?.webRequest?.onBeforeRequest) {
     chrome.webRequest.onBeforeRequest.addListener(
       (details) => {
+        if (details.tabId >= 0 && details.type === "main_frame" && details.url) {
+          tabUrlById.set(details.tabId, details.url);
+          return;
+        }
         if (details.tabId < 0 || details.type === "main_frame") {
           return;
         }
 
         const urlLower = (details.url || "").toLowerCase();
-        if (isAdOrJunkMedia(details.url, "", { initiator: details.initiator || "" })) {
+        const tabUrl = tabUrlById.get(details.tabId) || "";
+        if (isAdOrJunkMedia(details.url, "", { initiator: details.initiator || "", tabUrl, frameId: details.frameId })) {
           return;
         }
 
@@ -708,6 +777,8 @@ try {
           const rawName = parts[parts.length - 1] || (isHls ? "stream.m3u8" : "stream.mpd");
           let name = rawName;
           try { name = decodeURIComponent(rawName); } catch (e) {}
+          const pageCtx = tabUrl || details.initiator || "";
+          const isLive = isHls && (isStripchatContext(pageCtx) || isChaturbateContext(pageCtx));
           recordStream(details.tabId, {
             url: details.url,
             name: name,
@@ -717,6 +788,8 @@ try {
             is_hls: isHls,
             is_dash: isDash,
             is_stream: true,
+            is_live: isLive,
+            pageUrl: tabUrl,
             initiator: details.initiator || ""
           });
         }
@@ -737,7 +810,8 @@ try {
         }
 
         const urlLower = (details.url || "").toLowerCase();
-        if (isAdOrJunkMedia(details.url, "", { initiator: details.initiator || "" })) {
+        const tabUrl = tabUrlById.get(details.tabId) || "";
+        if (isAdOrJunkMedia(details.url, "", { initiator: details.initiator || "", tabUrl, frameId: details.frameId })) {
           return;
         }
 
@@ -844,12 +918,13 @@ try {
           const rawName = parts[parts.length - 1] || ("video." + ext);
           let name = rawName;
           try { name = decodeURIComponent(rawName); } catch (e) {}
-          if (isAdOrJunkMedia(details.url, name, { initiator: details.initiator || "" })) {
+          if (isAdOrJunkMedia(details.url, name, { initiator: details.initiator || "", tabUrl, frameId: details.frameId })) {
             return;
           }
+          const pageCtx = tabUrl || details.initiator || "";
           const isLive = isHls && (
-            urlLower.includes("chaturbate.com") ||
-            urlLower.includes("stripchat.com")
+            isStripchatContext(pageCtx) ||
+            isChaturbateContext(pageCtx)
           );
           recordStream(details.tabId, {
             url: details.url,
@@ -861,6 +936,7 @@ try {
             is_dash: isDash,
             is_stream: isStream,
             is_live: isLive,
+            pageUrl: tabUrl,
             initiator: details.initiator || ""
           });
         }
@@ -878,11 +954,14 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (message && message.action === "STORE_STREAM") {
     const tabId = (message.tabId !== undefined) ? message.tabId : (sender.tab ? sender.tab.id : -1);
     if (tabId >= 0 && message.stream) {
-      if (isAdOrJunkMedia(message.stream.url, message.stream.name, message.stream)) {
+      const tabUrl = (sender.tab && sender.tab.url) || message.stream.pageUrl || tabUrlById.get(tabId) || "";
+      if (tabUrl) tabUrlById.set(tabId, tabUrl);
+      const streamWithCtx = Object.assign({}, message.stream, { pageUrl: message.stream.pageUrl || tabUrl });
+      if (isAdOrJunkMedia(streamWithCtx.url, streamWithCtx.name, streamWithCtx)) {
         sendResponse({ success: false, reason: "ad_or_junk_filtered" });
         return true;
       }
-      recordStream(tabId, message.stream);
+      recordStream(tabId, streamWithCtx);
       sendResponse({ success: true });
     } else {
       sendResponse({ success: false });
@@ -892,6 +971,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     const tabId = (message.tabId !== undefined) ? message.tabId : (sender.tab ? sender.tab.id : -1);
     (async () => {
       let streams = [];
+      let activeTabUrl = (sender.tab && sender.tab.url) || (tabId >= 0 ? (tabUrlById.get(tabId) || "") : "");
+      if (tabId >= 0 && !activeTabUrl && chrome.tabs?.get) {
+        try {
+          const tInfo = await chrome.tabs.get(tabId);
+          if (tInfo && tInfo.url) {
+            activeTabUrl = tInfo.url;
+            tabUrlById.set(tabId, activeTabUrl);
+          }
+        } catch (e) {}
+      }
       if (tabId >= 0) {
         if (tabStreamHistory.has(tabId) && tabStreamHistory.get(tabId).size > 0) {
           streams = Array.from(tabStreamHistory.get(tabId).values());
@@ -912,7 +1001,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         }
       }
       // Strictly filter out any ads or junk previews before returning to UI
-      const cleanStreams = streams.filter(s => !isAdOrJunkMedia(s.url, s.name, s));
+      const cleanStreams = streams.filter(s => !isAdOrJunkMedia(s.url, s.name, Object.assign({}, s, { tabUrl: activeTabUrl || s.pageUrl || "" })));
       if (tabId >= 0) {
         const cleanMap = new Map();
         cleanStreams.forEach(s => cleanMap.set(s.url, s));
@@ -988,10 +1077,30 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   } else if (message && message.action === "GET_MEDIA_INFO") {
     (async () => {
       try {
+        const targetUrl = message.url || "";
+        const refUrl = message.referer || (sender.tab ? sender.tab.url : targetUrl);
+        let cookieStr = "";
+        if (chrome.cookies && targetUrl) {
+          try {
+            const c1 = await chrome.cookies.getAll({ url: targetUrl }).catch(() => []);
+            const c2 = (refUrl && refUrl !== targetUrl) ? await chrome.cookies.getAll({ url: refUrl }).catch(() => []) : [];
+            const allC = [...(c1 || []), ...(c2 || [])];
+            if (allC.length > 0) {
+              const cMap = new Map();
+              allC.forEach((c) => cMap.set(c.name, c.value));
+              cookieStr = Array.from(cMap.entries()).map(([k, v]) => `${k}=${v}`).join("; ");
+            }
+          } catch (ce) {}
+        }
         const response = await fetch("http://127.0.0.1:9666/api/media_info", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ url: message.url })
+          body: JSON.stringify({
+            url: targetUrl,
+            referer: refUrl,
+            user_agent: navigator.userAgent,
+            cookies: cookieStr
+          })
         });
         if (response.ok) {
           const data = await response.json();
@@ -1067,17 +1176,32 @@ async function sendToZero(options) {
       if (!finalReferer || (!finalReferer.includes("missav") && !finalReferer.includes("netflav") && !finalReferer.includes("lulu"))) {
         finalReferer = "https://missav.ws/";
       }
+    } else if (urlLower.includes("doppiocdn") || urlLower.includes("stripcdn") || urlLower.includes("stripchat")) {
+      if (!finalReferer || !isStripchatContext(finalReferer)) {
+        finalReferer = "https://stripchat.com/";
+      }
     }
 
     const cleanUrl = (options.url || "").split("?")[0].split("#")[0];
     const sniffed = capturedStreamHeaders.get(options.url) || capturedStreamHeaders.get(cleanUrl) || options.requestHeaders || {};
     const m3u8Text = options.m3u8Content || capturedM3u8Content.get(options.url) || capturedM3u8Content.get(cleanUrl) || "";
 
-    // Strip bulky m3u8Content from each variant item so JSON payload stays lean
+    const cleanFiniteNum = (val, fallback = 0) =>
+      (typeof val === "number" && Number.isFinite(val)) ? Math.round(val) : fallback;
+
+    // Strip bulky m3u8Content and sanitize non-finite numbers from each variant item
     const cleanVariants = Array.isArray(options.variants)
       ? options.variants.map((v) => {
           const copy = Object.assign({}, v);
           delete copy.m3u8Content;
+          copy.filesize = cleanFiniteNum(copy.filesize, -1);
+          copy.size = cleanFiniteNum(copy.size, -1);
+          copy.total_bytes = cleanFiniteNum(copy.total_bytes, -1);
+          copy.bitrate = cleanFiniteNum(copy.bitrate, 0);
+          copy.bandwidth = cleanFiniteNum(copy.bandwidth, 0);
+          copy.duration = cleanFiniteNum(copy.duration, 0);
+          copy.height = cleanFiniteNum(copy.height, 0);
+          copy.width = cleanFiniteNum(copy.width, 0);
           return copy;
         })
       : [];
@@ -1086,11 +1210,11 @@ async function sendToZero(options) {
       url: options.url,
       filename: options.filename || "",
       title: options.title || "",
-      filesize: options.filesize || -1,
+      filesize: options.is_live ? -1 : cleanFiniteNum(options.filesize, -1),
       resolution: options.resolution || "",
-      bitrate: options.bitrate || 0,
-      height: options.height || 0,
-      width: options.width || 0,
+      bitrate: cleanFiniteNum(options.bitrate, 0),
+      height: cleanFiniteNum(options.height, 0),
+      width: cleanFiniteNum(options.width, 0),
       variants: cleanVariants,
       m3u8_content: m3u8Text,
       companion_audio: options.companion_audio || null,

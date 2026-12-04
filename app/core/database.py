@@ -30,10 +30,19 @@ class Database:
         self.db_path = db_path or DEFAULT_DB_PATH
         os.makedirs(os.path.dirname(self.db_path), exist_ok=True)
         self._lock = threading.RLock()
+        self._initializing = False
         self._init_db()
 
     @contextmanager
     def _get_conn(self):
+        db_dir = os.path.dirname(self.db_path)
+        if db_dir:
+            os.makedirs(db_dir, exist_ok=True)
+        needs_reinit = (not self._initializing) and (
+            (not os.path.exists(self.db_path)) or os.path.getsize(self.db_path) == 0
+        )
+        if needs_reinit:
+            self._init_db()
         conn = sqlite3.connect(self.db_path, timeout=30.0, check_same_thread=False)
         try:
             with self._lock:
@@ -46,6 +55,16 @@ class Database:
                 pass
 
     def _init_db(self):
+        with self._lock:
+            if self._initializing:
+                return
+            self._initializing = True
+            try:
+                self._create_schema()
+            finally:
+                self._initializing = False
+
+    def _create_schema(self):
         with self._get_conn() as conn:
             cursor = conn.cursor()
             try:

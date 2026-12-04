@@ -69,13 +69,14 @@ class TestAntiTamperShield(unittest.TestCase):
         # Different feature name mismatch must fail
         self.assertFalse(self.mgr.verify_feature_token("unlimited_concurrent", tok))
 
-    def test_honeypot_tampered_state_drops_token(self):
-        # Force a fake serial in the database
-        self.db.set_setting("license_status", "fake_serial")
+    def test_full_version_ignores_db_status_tamper(self):
+        # Even if license_status in DB is altered, Full Version stays active and non-master
+        self.db.set_setting("license_status", "master_mode")
+        self.assertEqual(self.mgr.get_status(), LicenseStatus.FULL_VERSION)
+        self.assertFalse(self.mgr.is_master_mode())
         tok = self.mgr.get_feature_session_token("high_connections")
-        # Token derivation must fail when license is fake
-        self.assertIsNone(tok)
-        self.assertFalse(self.mgr.verify_feature_token("high_connections", tok))
+        self.assertIsNotNone(tok)
+        self.assertTrue(self.mgr.verify_feature_token("high_connections", tok))
 
 
 if __name__ == "__main__":

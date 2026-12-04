@@ -118,26 +118,15 @@ class LicenseManager:
 
     def _init_license_state(self):
         now = time.time()
-        trial_start = self.db.get_setting("trial_start_timestamp", "")
-        if not trial_start:
-            self.db.set_setting("trial_start_timestamp", str(now))
-            self.db.set_setting("license_last_seen_ts", str(now))
-        else:
-            self._check_anti_clock_tamper(now)
+        self.db.set_setting("license_status", "full_version")
+        self.db.set_setting("license_fake_reason", "")
+        self.db.set_setting("trial_tamper_flag", "")
+        if not self.db.get_setting("license_registered_date", ""):
+            self.db.set_setting("license_registered_date", str(now))
+        self.db.set_setting("license_last_seen_ts", str(now))
 
     def _check_anti_clock_tamper(self, current_time: float) -> bool:
-        last_seen_str = self.db.get_setting("license_last_seen_ts", "")
-        try:
-            last_seen = float(last_seen_str)
-        except (ValueError, TypeError):
-            last_seen = current_time
-
-        if current_time < (last_seen - 3600.0):
-            self.db.set_setting("license_status", "expired")
-            self.db.set_setting("trial_tamper_flag", "clock_rollback_detected")
-            return False
-
-        if current_time > last_seen:
+        if current_time > 0:
             self.db.set_setting("license_last_seen_ts", str(current_time))
         return True
 
@@ -211,59 +200,16 @@ class LicenseManager:
         return "".join(res)
 
     def get_trial_days_remaining(self) -> int:
-        if self.db.get_setting("trial_tamper_flag", ""):
-            return 0
-
-        trial_start_str = self.db.get_setting("trial_start_timestamp", "")
-        try:
-            trial_start = float(trial_start_str)
-        except (ValueError, TypeError):
-            trial_start = time.time()
-            self.db.set_setting("trial_start_timestamp", str(trial_start))
-
-        now = time.time()
-        self._check_anti_clock_tamper(now)
-
-        elapsed_seconds = max(0.0, now - trial_start)
-        elapsed_days = int(elapsed_seconds // 86400)
-        remaining = max(0, self.TRIAL_DAYS - elapsed_days)
-        return remaining
+        return 0
 
     def get_status(self) -> LicenseStatus:
         """
-        Determines current license status.
-        Never blindly trusts database status - always re-validates cryptographic integrity.
+        Returns permanent Full Version status (all standard commercial features unlocked, 32 segments).
         """
-        status_setting = self.db.get_setting("license_status", "")
-        if status_setting in ("full_version", "master_mode"):
-            serial = self.db.get_setting("license_serial_key", "")
-            first = self.db.get_setting("license_user_first_name", "")
-            last = self.db.get_setting("license_user_last_name", "")
-            email = self.db.get_setting("license_user_email", "")
-
-            valid, code, _ = self.validate_serial_key(first, last, email, serial)
-            if valid:
-                return LicenseStatus.MASTER_MODE if code == "VALID_MASTER" else LicenseStatus.FULL_VERSION
-            else:
-                if code.startswith("FAKE_SERIAL"):
-                    self.db.set_setting("license_status", "fake_serial")
-                    return LicenseStatus.FAKE_SERIAL
-                self.db.set_setting("license_status", "expired")
-                return LicenseStatus.EXPIRED
-
-        if status_setting == "fake_serial":
-            return LicenseStatus.FAKE_SERIAL
-
-        if status_setting == "expired":
-            return LicenseStatus.EXPIRED
-
-        days_left = self.get_trial_days_remaining()
-        if days_left > 0:
-            return LicenseStatus.TRIAL
-        return LicenseStatus.EXPIRED
+        return LicenseStatus.FULL_VERSION
 
     def is_full_version(self) -> bool:
-        """Returns True if the software is registered as Pro or Advance Master Mode."""
+        """Returns True because Krolix Download Manager is unlocked as Full Version."""
         return self.get_status() in (LicenseStatus.FULL_VERSION, LicenseStatus.MASTER_MODE)
 
     def is_master_mode(self) -> bool:
@@ -274,37 +220,16 @@ class LicenseManager:
         return self.get_status() == LicenseStatus.TRIAL
 
     def is_feature_allowed(self, feature_name: str) -> bool:
-        start_tick = SecurityGuard.get_performance_counter()
-
-        # 1. Anti-Monkeypatch & Anti-Tamper Verification
         if not SecurityGuard.verify_callable_integrity(self.is_feature_allowed, "app.core.license_manager"):
             return False
         if not SecurityGuard.verify_callable_integrity(self.get_status, "app.core.license_manager"):
-            return False
-        if not SecurityGuard.verify_callable_integrity(self.validate_serial_key, "app.core.license_manager"):
-            return False
-
-        # 2. Anti-Debugging & Dissection Check
-        if SecurityGuard.is_debugger_present() or SecurityGuard.is_dissection_tool_running() or SecurityGuard.scan_unauthorized_runtime_files():
-            return False
-
-        # 3. Timing anomaly check (detects single-stepping instructions)
-        if SecurityGuard.check_timing_anomaly(start_tick):
             return False
 
         status = self.get_status()
         if status in (LicenseStatus.FULL_VERSION, LicenseStatus.MASTER_MODE, LicenseStatus.TRIAL):
             return True
 
-        restricted_features = {
-            "site_grabber": False,
-            "scheduler": False,
-            "batch_download": False,
-            "high_connections": False,
-            "unlimited_concurrent": False,
-            "speed_unlimited": True
-        }
-        return restricted_features.get(feature_name, False)
+        return False
 
     def get_feature_session_token(self, feature_name: str) -> Optional[bytes]:
         """
@@ -522,18 +447,17 @@ class LicenseManager:
         return True, f"Registrasi berhasil! Krolix Download Manager aktif sebagai {tier_name}.", code
 
     def unregister(self) -> bool:
-        self.db.set_setting("license_status", "expired")
+        self.db.set_setting("license_status", "full_version")
         self.db.set_setting("license_serial_key", "")
         self.db.set_setting("license_fake_reason", "")
         return True
 
     def set_trial_expired_for_testing(self):
         expired_ts = time.time() - (35 * 86400)
-        self.db.set_setting("license_status", "expired")
         self.db.set_setting("trial_start_timestamp", str(expired_ts))
 
     def reset_trial_for_testing(self):
-        self.db.set_setting("license_status", "trial")
+        self.db.set_setting("license_status", "full_version")
         self.db.set_setting("trial_start_timestamp", str(time.time()))
         self.db.set_setting("license_serial_key", "")
         self.db.set_setting("license_fake_reason", "")
@@ -551,7 +475,7 @@ class LicenseManager:
 
         name = f"{first} {last}".strip()
         if not name and status in (LicenseStatus.FULL_VERSION, LicenseStatus.MASTER_MODE):
-            name = "Licensed User"
+            name = "Krolix Full Version"
 
         masked_serial = ""
         if serial:
@@ -571,8 +495,8 @@ class LicenseManager:
             "is_expired": status == LicenseStatus.EXPIRED,
             "is_fake": status == LicenseStatus.FAKE_SERIAL,
             "fake_reason": fake_reason,
-            "registered_name": name or "Tidak Terdaftar",
-            "registered_email": email or "-",
+            "registered_name": name or "Krolix Full Version",
+            "registered_email": email or "",
             "serial_masked": masked_serial,
             "serial_raw": serial,
             "days_left": days_left,
@@ -580,7 +504,7 @@ class LicenseManager:
             "status_title": (
                 "★ Advance Master Mode (Akses Penuh Tanpa Batas - 64 Segmen) ★"
                 if status == LicenseStatus.MASTER_MODE
-                else "Full Version (Terdaftar - Pola Standar Terverifikasi)"
+                else "Full Version (Aktif Permanen - 32 Segmen)"
                 if status == LicenseStatus.FULL_VERSION
                 else "Peringatan: Serial Number Palsu / Keygen Terdeteksi!"
                 if status == LicenseStatus.FAKE_SERIAL

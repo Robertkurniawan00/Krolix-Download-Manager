@@ -409,7 +409,7 @@ def handle_native_messaging():
 
                 subprocess.Popen(cmd, creationflags=flag)
 
-        lic_payload = {"is_full": False, "is_master": False, "tier": "Trial"}
+        lic_payload = {"is_full": True, "is_master": False, "tier": "Full Version"}
         try:
             from ..core.license_manager import LicenseManager
             lic_info = LicenseManager.get_instance().get_license_display_info()

@@ -2438,8 +2438,47 @@ class MainWindow(QMainWindow):
             is_video_platform = any(domain in url.lower() for domain in video_domains)
 
             if data.get("open_grabber") or (is_video_platform and not data.get("filename") and not data.get("filesize")):
-                self._show_media_dialog(default_url=url)
+                grab_headers = dict(data.get("headers") or {}) if isinstance(data.get("headers"), dict) else {}
+                if data.get("referer") and "Referer" not in grab_headers:
+                    grab_headers["Referer"] = str(data["referer"])
+                if data.get("user_agent") and "User-Agent" not in grab_headers:
+                    grab_headers["User-Agent"] = str(data["user_agent"])
+                if data.get("cookies") and "Cookie" not in grab_headers:
+                    grab_headers["Cookie"] = str(data["cookies"])
+                self._show_media_dialog(default_url=url, headers=grab_headers or None)
             else:
+                def _is_ad_stream_url(u_val: str) -> bool:
+                    ul = (u_val or "").lower()
+                    return any(p in ul for p in ("/cpa/", "/advert/", "/mouflon-advert/"))
+
+                if _is_ad_stream_url(url):
+                    promoted = ""
+                    for v_item in (data.get("variants") or []):
+                        if isinstance(v_item, dict) and v_item.get("url") and not _is_ad_stream_url(v_item["url"]):
+                            promoted = str(v_item["url"])
+                            break
+                    if not promoted:
+                        fb_raw = data.get("fallbackUrls") or data.get("fallback_urls") or []
+                        fb_list = fb_raw.split("|||") if isinstance(fb_raw, str) else list(fb_raw)
+                        for fb_u in fb_list:
+                            if fb_u and not _is_ad_stream_url(str(fb_u)):
+                                promoted = str(fb_u)
+                                break
+                    if promoted:
+                        url = promoted
+                    else:
+                        page_ctx = data.get("pageUrl") or data.get("page_url") or data.get("referer") or ""
+                        if page_ctx and not _is_ad_stream_url(str(page_ctx)):
+                            grab_headers = dict(data.get("headers") or {}) if isinstance(data.get("headers"), dict) else {}
+                            if data.get("referer") and "Referer" not in grab_headers:
+                                grab_headers["Referer"] = str(data["referer"])
+                            if data.get("user_agent") and "User-Agent" not in grab_headers:
+                                grab_headers["User-Agent"] = str(data["user_agent"])
+                            if data.get("cookies") and "Cookie" not in grab_headers:
+                                grab_headers["Cookie"] = str(data["cookies"])
+                            self._show_media_dialog(default_url=str(page_ctx), headers=grab_headers or None)
+                            return
+
                 filename = data.get("filename", "")
                 is_live = bool(data.get("is_live", False))
                 is_hls = (
@@ -2487,7 +2526,8 @@ class MainWindow(QMainWindow):
 
                 if filename:
                     filename = sanitize_filename(filename)
-                filesize = data.get("filesize", -1)
+                raw_fs = data.get("filesize")
+                filesize = int(raw_fs) if isinstance(raw_fs, (int, float)) and raw_fs > 0 else -1
                 default_dir = self.db.get_setting("default_save_path", os.path.join(os.path.expanduser("~"), "Downloads"))
                 custom_dir = data.get("save_dir")
                 effective_dir = custom_dir if (custom_dir and os.path.isdir(custom_dir)) else default_dir
@@ -2511,9 +2551,22 @@ class MainWindow(QMainWindow):
                     return
 
                 from .add_dialog import AddDownloadDialog
-                variants_list = data.get("variants") or []
-                initial_res = data.get("resolution") or (f"{data.get('height')}p" if data.get("height") else "")
-                initial_bw = data.get("bitrate") or 0
+                raw_variants = data.get("variants") or []
+                variants_list = []
+                for v_item in raw_variants:
+                    if not isinstance(v_item, dict):
+                        continue
+                    v_clean = dict(v_item)
+                    for num_k, num_def in (("total_bytes", -1), ("filesize", -1), ("size", -1), ("bitrate", 0), ("bandwidth", 0), ("duration", 0), ("height", 0), ("width", 0)):
+                        val = v_clean.get(num_k)
+                        v_clean[num_k] = val if isinstance(val, (int, float)) else num_def
+                    variants_list.append(v_clean)
+
+                raw_h = data.get("height")
+                safe_h = int(raw_h) if isinstance(raw_h, (int, float)) and raw_h > 0 else 0
+                initial_res = data.get("resolution") or (f"{safe_h}p" if safe_h else "")
+                raw_bw = data.get("bitrate")
+                initial_bw = int(raw_bw) if isinstance(raw_bw, (int, float)) and raw_bw > 0 else 0
                 dlg = AddDownloadDialog(
                     self.engine,
                     initial_url=url,
@@ -3507,7 +3560,7 @@ class MainWindow(QMainWindow):
         except Exception as e:
             QMessageBox.critical(self, "Galat Impor", f"Gagal membaca berkas unduhan:\n{e}")
 
-    def _show_media_dialog(self, default_url: str = ""):
+    def _show_media_dialog(self, default_url: str = "", headers: dict = None):
         if self._current_media_dialog is not None and self._current_media_dialog.isVisible():
             try:
                 self._current_media_dialog.raise_()
@@ -3519,7 +3572,7 @@ class MainWindow(QMainWindow):
             return
 
         from .media_dialog import MediaDialog
-        dlg = MediaDialog(default_url=default_url, parent=self)
+        dlg = MediaDialog(default_url=default_url, parent=self, headers=headers)
         self._current_media_dialog = dlg
         dlg.raise_()
         dlg.activateWindow()
@@ -3761,9 +3814,10 @@ class MainWindow(QMainWindow):
             lbl_owner_hdr.setStyleSheet("font-size: 11px; color: #94a3b8; font-weight: 500;")
             card_vbox.addWidget(lbl_owner_hdr)
 
-            reg_name = lic_info.get("registered_name", "Registered User")
+            reg_name = lic_info.get("registered_name", "Krolix Full Version")
             reg_email = lic_info.get("registered_email", "")
-            lbl_owner = QLabel(f"<b>{reg_name}</b> <span style='color: #64748b;'>&lt;{reg_email}&gt;</span>" if reg_email else f"<b>{reg_name}</b>")
+            has_email = bool(reg_email and reg_email != "-")
+            lbl_owner = QLabel(f"<b>{reg_name}</b> <span style='color: #64748b;'>&lt;{reg_email}&gt;</span>" if has_email else f"<b>{reg_name}</b>")
             lbl_owner.setStyleSheet("font-size: 12px; color: #f8fafc;")
             card_vbox.addWidget(lbl_owner)
 
@@ -4311,9 +4365,9 @@ class MainWindow(QMainWindow):
         is_full = LicenseManager.get_instance(self.db).is_full_version()
         if hasattr(self, "act_registration"):
             if is_full:
-                self.act_registration.setEnabled(False)
-                self.act_registration.setText("Registration (Registered)")
-                self.act_registration.setToolTip("Aplikasi telah terdaftar dengan lisensi sah.")
+                self.act_registration.setEnabled(True)
+                self.act_registration.setText("License Info (Full Version)")
+                self.act_registration.setToolTip("Lihat status dan informasi lisensi Full Version.")
             else:
                 self.act_registration.setEnabled(True)
                 self.act_registration.setText("Registration...")
@@ -4321,6 +4375,7 @@ class MainWindow(QMainWindow):
 
         if hasattr(self, "act_buy"):
             self.act_buy.setEnabled(not is_full)
+            self.act_buy.setVisible(not is_full)
 
     def _on_license_status_changed(self):
         self._update_window_title()

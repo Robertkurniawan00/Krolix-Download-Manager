@@ -316,13 +316,13 @@ class ExtensionDialog(QDialog):
         if sys.platform == "win32":
             try:
                 import winreg
-                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Google\Chrome\NativeMessagingHosts\com.zero.downloader") as _:
+                with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Google\Chrome\NativeMessagingHosts\com.krolix.downloader") as _:
                     nm_registered = True
             except Exception:
                 nm_registered = False
 
         if nm_registered:
-            self.lbl_nm_status.setText("● Host Integrasi Terpasang & Aktif (com.zero.downloader)")
+            self.lbl_nm_status.setText("● Host Integrasi Terpasang & Aktif (com.krolix.downloader)")
             self.lbl_nm_status.setStyleSheet("font-size: 12px; font-weight: 600; color: #10b981;")
         else:
             self.lbl_nm_status.setText("○ Host Integrasi Belum Terdaftar di Registry")

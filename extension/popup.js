@@ -102,24 +102,6 @@ document.addEventListener("DOMContentLoaded", async () => {
     connectionText.innerText = "App Offline";
   }
 
-  // Query active tab and fetch captured streams
-  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
-    if (!tabs || !tabs[0]) {
-      renderStreams([], null);
-      return;
-    }
-    const activeTab = tabs[0];
-    cachedTab = activeTab;
-    chrome.runtime.sendMessage(
-      { action: "GET_TAB_STREAMS", tabId: activeTab.id },
-      (response) => {
-        const streams = (response && response.streams) ? response.streams : [];
-        cachedStreams = streams;
-        renderStreams(streams, activeTab);
-      }
-    );
-  });
-
   // 1. Blurred, thumbnail previews, teaser loops, storyboard video streams
   const JUNK_PREVIEW_PATTERNS = [
     "blurred",
@@ -270,18 +252,11 @@ document.addEventListener("DOMContentLoaded", async () => {
     "coinhive.com",
 
     // Live Cam Affiliate Widgets & Ad Streams
-    "doppiocdn.com",
-    "doppiocdn.net",
-    "doppiocdn.org",
-    "doppiocdn.live",
-    "edge-hls.doppiocdn",
-    "b-hls-",
     "strpst.com",
     "xlivrdr.com",
     "tsyndicate.com",
     "realsrv.com",
     "bcrncdn.com",
-    "mmcdn.com",
     "cbjpeg.com",
     "dditscdn.com",
     "wmcdns.com",
@@ -298,7 +273,7 @@ document.addEventListener("DOMContentLoaded", async () => {
     "streamate.com",
     "chaturbate.com/affiliates",
     "chaturbate.com/in/",
-    "stripchat.com/checkUrl",
+    "stripchat.com/checkurl",
 
     // Verification & Measurement
     "moatads.com",
@@ -310,20 +285,58 @@ document.addEventListener("DOMContentLoaded", async () => {
     "adloox.com"
   ];
 
+  // Stream CDNs used by Stripchat & Chaturbate (allowed on their own site, blocked as affiliate ads elsewhere)
+  const STRIPCHAT_STREAM_CDN_DOMAINS = [
+    "doppiocdn.com",
+    "doppiocdn.net",
+    "doppiocdn.org",
+    "doppiocdn.live",
+    "doppiocdn.media",
+    "edge-hls.doppiocdn",
+    "b-hls-",
+    "stripcdn.com"
+  ];
+  const CHATURBATE_STREAM_CDN_DOMAINS = [
+    "mmcdn.com"
+  ];
+
   // 3. Ad URL & Query regex
   const AD_URL_REGEX = /(?:^|[/?&_#.-])(?:vast|vpaid|ima3|imasdk|interactive-media-ads|preroll|midroll|postroll|popunder|interstitial|ad_unit|adunit|ad_banner|ad_video|ad-video|advideo|ad_stream|adstream|ad_system|ad_tag|adtag|video-ad|video_ad|videoad|videoads|advert|advertisement|sponsored|promo_video|promoted|commercial|adformat|ad_format|ad_cpn|ad_type|adurl|ad_network|ad_client|ad_slot|ad_channel|ad_companion|ad_provider)(?:[/?&=_#.-]|$)/i;
   const AD_PATH_REGEX = /\/(?:ads|ad|advert|advertising|banners?|commercials?|promos?|sponsors?)\/(?:video|stream|vast|vpaid|m3u8|mp4|hls|dash|delivery)/i;
   const AD_QUERY_PARAM_REGEX = /[?&](?:adformat|ad_format|ad_type|ad_tag|adtag|ad_id|adurl|ad_network|ad_client|ad_slot|ad_channel|ad_companion|ad_provider|ad_cpn|is_ad|isad|ctas|gvi)=/i;
-  const LIVE_CAM_WIDGET_REGEX = /(?:\b(?:auto|\d{3,4}p)\.m3u8_\d{5,15}|\.m3u8_\d{6,15}(?:$|[?&])|\/hls\/\d{6,12}\/(?:master\/)?\d{6,12}(?:_auto|_\d{3,4}p)?\.m3u8)/i;
+  const AFFILIATE_M3U8_WIDGET_REGEX = /(?:\b(?:auto|\d{3,4}p)\.m3u8_\d{5,15}|\.m3u8_\d{6,15}(?:$|[?&]))/i;
+  const CAM_HLS_PATH_REGEX = /\/hls\/\d{6,12}\/(?:master\/)?\d{6,12}(?:_auto|_\d{3,4}p)?\.m3u8/i;
+
+  function isStripchatContext(ctx) {
+    return /\bstripchat\.(?:com|org|me|live|global)\b/i.test(ctx || "");
+  }
+
+  function isChaturbateContext(ctx) {
+    return /\b(?:chaturbate\.(?:com|eu|global)|cb\.live)\b/i.test(ctx || "");
+  }
 
   function isAdOrJunkMedia(url, name, payload) {
     if (!url) return false;
     const u = (url || "").toLowerCase();
     const n = (name || "").toLowerCase();
     const full = u + " " + n;
+    const pageCtx = (payload && (payload.tabUrl || payload.pageUrl || payload.referer)) ? String(payload.tabUrl || payload.pageUrl || payload.referer).toLowerCase() : "";
+    const onStripchat = isStripchatContext(pageCtx);
+    const onChaturbate = isChaturbateContext(pageCtx);
+
+    // 0a. Stripchat CPA / promo / advert streams
+    if (u.includes("/cpa/") || u.includes("/advert/") || u.includes("/mouflon-advert/")) {
+      return true;
+    }
+    if (payload && payload.m3u8Content && String(payload.m3u8Content).toLowerCase().includes("#ext-x-mouflon-advert")) {
+      return true;
+    }
 
     // 0. Live-cam affiliate widget streams (e.g. 480p.m3u8_270084900, auto.m3u8_223164248)
-    if (LIVE_CAM_WIDGET_REGEX.test(u) || LIVE_CAM_WIDGET_REGEX.test(n) || LIVE_CAM_WIDGET_REGEX.test(full)) {
+    if (AFFILIATE_M3U8_WIDGET_REGEX.test(u) || AFFILIATE_M3U8_WIDGET_REGEX.test(n) || AFFILIATE_M3U8_WIDGET_REGEX.test(full)) {
+      return true;
+    }
+    if (!onStripchat && !onChaturbate && (CAM_HLS_PATH_REGEX.test(u) || CAM_HLS_PATH_REGEX.test(n) || CAM_HLS_PATH_REGEX.test(full))) {
       return true;
     }
 
@@ -335,6 +348,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     // 2. Video Advertising Networks & Ad Servers (URL or initiator domain)
     const initiator = (payload && payload.initiator) ? (payload.initiator || "").toLowerCase() : "";
     if (AD_DOMAINS_AND_SERVERS.some((ad) => u.includes(ad) || initiator.includes(ad))) {
+      return true;
+    }
+    if (!onStripchat && STRIPCHAT_STREAM_CDN_DOMAINS.some((cdn) => u.includes(cdn) || initiator.includes(cdn))) {
+      return true;
+    }
+    if (!onChaturbate && CHATURBATE_STREAM_CDN_DOMAINS.some((cdn) => u.includes(cdn) || initiator.includes(cdn))) {
       return true;
     }
 
@@ -354,6 +373,24 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     return false;
   }
+
+  // Query active tab and fetch captured streams (after filter constants/helpers are initialized)
+  chrome.tabs.query({ active: true, currentWindow: true }, (tabs) => {
+    if (!tabs || !tabs[0]) {
+      renderStreams([], null);
+      return;
+    }
+    const activeTab = tabs[0];
+    cachedTab = activeTab;
+    chrome.runtime.sendMessage(
+      { action: "GET_TAB_STREAMS", tabId: activeTab.id },
+      (response) => {
+        const streams = (response && response.streams) ? response.streams : [];
+        cachedStreams = streams;
+        renderStreams(streams, activeTab);
+      }
+    );
+  });
 
   function deduplicateStreams(streams) {
     if (!smartGroupEnabled || streams.length <= 1) return streams;
@@ -385,11 +422,13 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function renderStreams(streams, activeTab) {
     streamsList.innerHTML = "";
+    const activeTabUrl = activeTab ? (activeTab.url || "") : "";
+    const isCamTab = isStripchatContext(activeTabUrl) || isChaturbateContext(activeTabUrl);
 
     // Strictly filter out ads, junk previews, and .ts / .m4s / mp2t fragments
     const rawValidStreams = (streams || []).filter((s) => {
       if (!s || !s.url) return false;
-      if (isAdOrJunkMedia(s.url, s.name, s)) return false;
+      if (isAdOrJunkMedia(s.url, s.name, Object.assign({}, s, { tabUrl: activeTabUrl || s.pageUrl || "" }))) return false;
       const u = (s.url || "").toLowerCase();
       const ext = (s.ext || "").toLowerCase();
       const isFragment = ext.includes("ts") ||
@@ -540,8 +579,9 @@ document.addEventListener("DOMContentLoaded", async () => {
             action: "DOWNLOAD_MEDIA",
             data: {
               url: s.url,
-              masterUrl: s.masterUrl || "",
-              pageUrl: activeTab ? activeTab.url : "",
+              masterUrl: s.masterUrl || s.master_url || "",
+              pageUrl: activeTabUrl,
+              referer: activeTabUrl,
               initiator: s.initiator || "",
               filename: outFilename,
               filesize: bytesVal || -1,
@@ -555,6 +595,7 @@ document.addEventListener("DOMContentLoaded", async () => {
               is_media: true,
               is_hls: isHls || isDash,
               is_dash: isDash,
+              is_live: !!(s.is_live || isCamTab),
               variants: hlsVariants
             }
           }, (res) => {

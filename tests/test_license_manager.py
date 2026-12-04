@@ -22,23 +22,25 @@ class TestLicenseManager(unittest.TestCase):
         except Exception:
             pass
 
-    def test_initial_trial_state(self):
+    def test_initial_full_version_state(self):
         status = self.mgr.get_status()
-        self.assertEqual(status, LicenseStatus.TRIAL)
-        self.assertTrue(self.mgr.is_trial_active())
-        self.assertFalse(self.mgr.is_full_version())
+        self.assertEqual(status, LicenseStatus.FULL_VERSION)
+        self.assertTrue(self.mgr.is_full_version())
+        self.assertFalse(self.mgr.is_trial_active())
         self.assertFalse(self.mgr.is_master_mode())
-        self.assertGreaterEqual(self.mgr.get_trial_days_remaining(), 29)
+        self.assertEqual(self.mgr.get_trial_days_remaining(), 0)
 
-    def test_trial_feature_allowance(self):
+    def test_full_version_feature_allowance(self):
         self.assertTrue(self.mgr.is_feature_allowed("site_grabber"))
         self.assertTrue(self.mgr.is_feature_allowed("scheduler"))
+        self.assertTrue(self.mgr.is_feature_allowed("batch_download"))
+        self.assertTrue(self.mgr.is_feature_allowed("high_connections"))
+        self.assertTrue(self.mgr.is_feature_allowed("unlimited_concurrent"))
         self.assertEqual(self.mgr.get_max_segments_allowed(), 32)
         self.assertEqual(self.mgr.get_max_concurrent_allowed(), 32)
 
     def test_blacklisted_serial_detection(self):
         """Tests that notoriously leaked serial keys from cracking forums are caught immediately."""
-        name = "Pirate User"
         email = "pirate@torrents.ru"
         leaked_key = "7HL92-9F4K2-109KD-84720"
 
@@ -52,7 +54,7 @@ class TestLicenseManager(unittest.TestCase):
         self.assertFalse(valid)
         self.assertEqual(code, "INVALID_KEY")
 
-    def test_database_tampering_defense(self):
+    def test_database_tampering_cannot_escalate_master(self):
         """Attacker manually modifies SQLite database to pretend to be Master Mode."""
         self.db.set_setting("license_status", "master_mode")
         self.db.set_setting("license_serial_key", "ZMMST-FAKE1-22222-33333")
@@ -60,23 +62,20 @@ class TestLicenseManager(unittest.TestCase):
         self.db.set_setting("license_user_last_name", "Crack")
         self.db.set_setting("license_user_email", "hacker@crack.com")
 
-        # get_status() re-verifies cryptographic HMAC and detects the fake
         status = self.mgr.get_status()
-        self.assertIn(status, (LicenseStatus.EXPIRED, LicenseStatus.FAKE_SERIAL))
+        self.assertEqual(status, LicenseStatus.FULL_VERSION)
         self.assertFalse(self.mgr.is_master_mode())
 
-    def test_expired_and_restricted_mode(self):
+    def test_full_version_persists_after_trial_expiry_or_unregister(self):
         self.mgr.set_trial_expired_for_testing()
-        self.assertEqual(self.mgr.get_status(), LicenseStatus.EXPIRED)
-        self.assertFalse(self.mgr.is_full_version())
+        self.mgr.unregister()
+        self.assertEqual(self.mgr.get_status(), LicenseStatus.FULL_VERSION)
+        self.assertTrue(self.mgr.is_full_version())
         self.assertFalse(self.mgr.is_trial_active())
-        self.assertEqual(self.mgr.get_trial_days_remaining(), 0)
-
-        # Restricted features
-        self.assertFalse(self.mgr.is_feature_allowed("site_grabber"))
-        self.assertFalse(self.mgr.is_feature_allowed("scheduler"))
-        self.assertEqual(self.mgr.get_max_segments_allowed(), 4)
-        self.assertEqual(self.mgr.get_max_concurrent_allowed(), 2)
+        self.assertTrue(self.mgr.is_feature_allowed("site_grabber"))
+        self.assertTrue(self.mgr.is_feature_allowed("scheduler"))
+        self.assertEqual(self.mgr.get_max_segments_allowed(), 32)
+        self.assertEqual(self.mgr.get_max_concurrent_allowed(), 32)
 
 
 if __name__ == "__main__":

@@ -80,6 +80,16 @@
     }
   }
 
+  function getSafeVideoDuration() {
+    if (!activeVideo) return 0;
+    const d = activeVideo.duration;
+    return (typeof d === "number" && Number.isFinite(d) && d > 0) ? d : 0;
+  }
+
+  function safeFiniteInt(val, fallback = 0) {
+    return (typeof val === "number" && Number.isFinite(val)) ? Math.round(val) : fallback;
+  }
+
   function safeSendMessage(message, callback) {
     if (!isExtensionValid()) {
       cleanupOrphanedScript();
@@ -87,7 +97,13 @@
     }
     try {
       chrome.runtime.sendMessage(message, (response) => {
-        if (!isExtensionValid() || chrome.runtime?.lastError) {
+        if (!isExtensionValid()) {
+          return;
+        }
+        if (chrome.runtime?.lastError) {
+          if (typeof callback === "function") {
+            callback({ success: false, error: chrome.runtime.lastError.message || "Extension messaging error" });
+          }
           return;
         }
         if (typeof callback === "function") {
@@ -260,18 +276,11 @@
     "coinhive.com",
 
     // Live Cam Affiliate Widgets & Ad Streams
-    "doppiocdn.com",
-    "doppiocdn.net",
-    "doppiocdn.org",
-    "doppiocdn.live",
-    "edge-hls.doppiocdn",
-    "b-hls-",
     "strpst.com",
     "xlivrdr.com",
     "tsyndicate.com",
     "realsrv.com",
     "bcrncdn.com",
-    "mmcdn.com",
     "cbjpeg.com",
     "dditscdn.com",
     "wmcdns.com",
@@ -288,7 +297,7 @@
     "streamate.com",
     "chaturbate.com/affiliates",
     "chaturbate.com/in/",
-    "stripchat.com/checkUrl",
+    "stripchat.com/checkurl",
 
     // Verification & Measurement
     "moatads.com",
@@ -300,11 +309,30 @@
     "adloox.com"
   ];
 
+  // Stream CDNs used by Stripchat & Chaturbate (allowed on their own top-level site, blocked as affiliate ads elsewhere)
+  const STRIPCHAT_STREAM_CDN_DOMAINS = [
+    "doppiocdn.com",
+    "doppiocdn.net",
+    "doppiocdn.org",
+    "doppiocdn.live",
+    "doppiocdn.media",
+    "edge-hls.doppiocdn",
+    "b-hls-",
+    "stripcdn.com"
+  ];
+  const CHATURBATE_STREAM_CDN_DOMAINS = [
+    "mmcdn.com"
+  ];
+
   // 3. Ad URL & Query regex
   const AD_URL_REGEX = /(?:^|[/?&_#.-])(?:vast|vpaid|ima3|imasdk|interactive-media-ads|preroll|midroll|postroll|popunder|interstitial|ad_unit|adunit|ad_banner|ad_video|ad-video|advideo|ad_stream|adstream|ad_system|ad_tag|adtag|video-ad|video_ad|videoad|videoads|advert|advertisement|sponsored|promo_video|promoted|commercial|adformat|ad_format|ad_cpn|ad_type|adurl|ad_network|ad_client|ad_slot|ad_channel|ad_companion|ad_provider)(?:[/?&=_#.-]|$)/i;
   const AD_PATH_REGEX = /\/(?:ads|ad|advert|advertising|banners?|commercials?|promos?|sponsors?)\/(?:video|stream|vast|vpaid|m3u8|mp4|hls|dash|delivery)/i;
   const AD_QUERY_PARAM_REGEX = /[?&](?:adformat|ad_format|ad_type|ad_tag|adtag|ad_id|adurl|ad_network|ad_client|ad_slot|ad_channel|ad_companion|ad_provider|ad_cpn|is_ad|isad|ctas|gvi)=/i;
-  const LIVE_CAM_WIDGET_REGEX = /(?:\b(?:auto|\d{3,4}p)\.m3u8_\d{5,15}|\.m3u8_\d{6,15}(?:$|[?&])|\/hls\/\d{6,12}\/(?:master\/)?\d{6,12}(?:_auto|_\d{3,4}p)?\.m3u8)/i;
+  const AFFILIATE_M3U8_WIDGET_REGEX = /(?:\b(?:auto|\d{3,4}p)\.m3u8_\d{5,15}|\.m3u8_\d{6,15}(?:$|[?&]))/i;
+  const CAM_HLS_PATH_REGEX = /\/hls\/\d{6,12}\/(?:master\/)?\d{6,12}(?:_auto|_\d{3,4}p)?\.m3u8/i;
+
+  const IS_TOP_STRIPCHAT = (window === window.top) && /\bstripchat\.(?:com|org|me|live|global)\b/i.test(window.location.hostname || "");
+  const IS_TOP_CHATURBATE = (window === window.top) && /\b(?:chaturbate\.(?:com|eu|global)|cb\.live)\b/i.test(window.location.hostname || "");
 
   function isAdIframe() {
     try {
@@ -316,7 +344,13 @@
       if (AD_DOMAINS_AND_SERVERS.some((ad) => host.includes(ad) || href.includes(ad))) {
         return true;
       }
-      if (AD_URL_REGEX.test(href) || AD_PATH_REGEX.test(href) || AD_QUERY_PARAM_REGEX.test(href) || LIVE_CAM_WIDGET_REGEX.test(href)) {
+      if (STRIPCHAT_STREAM_CDN_DOMAINS.some((cdn) => host.includes(cdn) || href.includes(cdn))) {
+        return true;
+      }
+      if (CHATURBATE_STREAM_CDN_DOMAINS.some((cdn) => host.includes(cdn) || href.includes(cdn))) {
+        return true;
+      }
+      if (AD_URL_REGEX.test(href) || AD_PATH_REGEX.test(href) || AD_QUERY_PARAM_REGEX.test(href) || AFFILIATE_M3U8_WIDGET_REGEX.test(href) || CAM_HLS_PATH_REGEX.test(href)) {
         return true;
       }
 
@@ -352,8 +386,19 @@
     const n = (name || "").toLowerCase();
     const full = u + " " + n;
 
+    // 0a. Stripchat CPA / promo / advert streams
+    if (u.includes("/cpa/") || u.includes("/advert/") || u.includes("/mouflon-advert/")) {
+      return true;
+    }
+    if (payload && payload.m3u8Content && String(payload.m3u8Content).toLowerCase().includes("#ext-x-mouflon-advert")) {
+      return true;
+    }
+
     // 0. Live-cam affiliate widget streams (e.g. 480p.m3u8_270084900, auto.m3u8_223164248)
-    if (LIVE_CAM_WIDGET_REGEX.test(u) || LIVE_CAM_WIDGET_REGEX.test(n) || LIVE_CAM_WIDGET_REGEX.test(full)) {
+    if (AFFILIATE_M3U8_WIDGET_REGEX.test(u) || AFFILIATE_M3U8_WIDGET_REGEX.test(n) || AFFILIATE_M3U8_WIDGET_REGEX.test(full)) {
+      return true;
+    }
+    if (!IS_TOP_STRIPCHAT && !IS_TOP_CHATURBATE && (CAM_HLS_PATH_REGEX.test(u) || CAM_HLS_PATH_REGEX.test(n) || CAM_HLS_PATH_REGEX.test(full))) {
       return true;
     }
 
@@ -365,6 +410,12 @@
     // 2. Video Advertising Networks & Ad Servers
     const initiator = (payload && payload.initiator) ? (payload.initiator || "").toLowerCase() : "";
     if (AD_DOMAINS_AND_SERVERS.some((ad) => u.includes(ad) || initiator.includes(ad))) {
+      return true;
+    }
+    if (!IS_TOP_STRIPCHAT && STRIPCHAT_STREAM_CDN_DOMAINS.some((cdn) => u.includes(cdn) || initiator.includes(cdn))) {
+      return true;
+    }
+    if (!IS_TOP_CHATURBATE && CHATURBATE_STREAM_CDN_DOMAINS.some((cdn) => u.includes(cdn) || initiator.includes(cdn))) {
       return true;
     }
 
@@ -565,6 +616,10 @@
         text = await resp.text();
       }
       if (!text || !text.includes("#EXTM3U")) return null;
+      if (text.includes("#EXT-X-MOUFLON-ADVERT")) {
+        m3u8TextCache.set(m3u8Url, "__AD_BLOCKED__");
+        return null;
+      }
       m3u8TextCache.set(m3u8Url, text);
 
       if (!text.includes("#EXT-X-STREAM-INF")) {
@@ -575,15 +630,20 @@
           for (const m of matches) {
             sumDur += parseFloat(m[1]) || 0;
           }
-          const dur = sumDur || videoDuration || (activeVideo ? activeVideo.duration : 0) || 0;
+          const safeVidDur = getSafeVideoDuration();
+          const safeParamDur = (typeof videoDuration === "number" && Number.isFinite(videoDuration) && videoDuration > 0) ? videoDuration : 0;
+          const dur = (Number.isFinite(sumDur) && sumDur > 0) ? sumDur : (safeParamDur || safeVidDur);
           const h = (activeVideo ? activeVideo.videoHeight : 0) || 0;
           const w = (activeVideo ? activeVideo.videoWidth : 0) || 0;
           const resStr = (w && h) ? `${w}x${h}` : (h ? `${h}p` : "Original");
-          const isLiveStream = !text.includes("#EXT-X-ENDLIST") || window.location.hostname.includes("chaturbate.com") || window.location.hostname.includes("stripchat.com");
+          const isLiveStream = !text.includes("#EXT-X-ENDLIST") || IS_TOP_CHATURBATE || IS_TOP_STRIPCHAT;
           const vLabel = h ? `${h}p` : "Original";
           const singleVariant = [{
             url: m3u8Url,
             masterUrl: m3u8Url,
+            master_url: m3u8Url,
+            pageUrl: window.location.href,
+            initiator: window.location.origin,
             height: h,
             width: w,
             resolution: resStr,
@@ -592,17 +652,19 @@
             filesize: -1,
             size: -1,
             total_bytes: -1,
-            duration: dur,
+            duration: isLiveStream ? 0 : dur,
             ext: "mp4",
             is_hls: true,
             is_stream: true,
             is_live: isLiveStream,
             label: vLabel,
             name: vLabel,
-            display_name: h ? `${h}p (${resStr})` : "Original",
-            m3u8Content: text
+            display_name: isLiveStream ? (h ? `${h}p (${resStr}) • LIVE` : "Live Stream") : (h ? `${h}p (${resStr})` : "Original"),
+            m3u8Content: isLiveStream ? "" : text
           }];
-          parsedPlaylistsCache.set(m3u8Url, singleVariant);
+          if (!isLiveStream) {
+            parsedPlaylistsCache.set(m3u8Url, singleVariant);
+          }
           return singleVariant;
         }
         return null;
@@ -650,12 +712,12 @@
               continue;
             }
 
-            const dur = videoDuration || (activeVideo ? activeVideo.duration : 0) || 0;
-            const estimatedBytes = (bandwidth && dur > 0) ? Math.round((bandwidth * dur) / 8) : -1;
+            const isLiveStream = !text.includes("#EXT-X-ENDLIST") || IS_TOP_CHATURBATE || IS_TOP_STRIPCHAT;
+            const safeParamDur = (typeof videoDuration === "number" && Number.isFinite(videoDuration) && videoDuration > 0) ? videoDuration : 0;
+            const dur = isLiveStream ? 0 : (safeParamDur || getSafeVideoDuration());
+            const estimatedBytes = (!isLiveStream && bandwidth > 0 && dur > 0) ? Math.round((bandwidth * dur) / 8) : -1;
             const resStr = (width && height) ? `${width}x${height}` : (height ? `${height}p` : "");
             const bitKbps = bandwidth ? Math.round(bandwidth / 1000) : 0;
-
-            const isLiveStream = !text.includes("#EXT-X-ENDLIST") || window.location.hostname.includes("chaturbate.com") || window.location.hostname.includes("stripchat.com");
 
             const vLabel = height ? `${height}p` : "HLS Stream";
             const parts = [];
@@ -668,6 +730,9 @@
             variants.push({
               url: resolvedUrl,
               masterUrl: m3u8Url,
+              master_url: m3u8Url,
+              pageUrl: window.location.href,
+              initiator: window.location.origin,
               height: height,
               width: width,
               resolution: resStr,
@@ -693,9 +758,9 @@
       if (variants.length > 0) {
         variants.sort((a, b) => (b.height || 0) - (a.height || 0) || (b.bandwidth || 0) - (a.bandwidth || 0));
 
-        // Fetch top variant media playlist to compute exact duration, filesize, AND cache its #EXTM3U text!
+        // Fetch top variant media playlist only for VOD streams to compute duration/filesize (skip redundant fetch on live cam sites)
         let activeDur = videoDuration || (activeVideo ? activeVideo.duration : 0) || 0;
-        if (variants[0].url) {
+        if (variants[0].url && !(IS_TOP_STRIPCHAT || IS_TOP_CHATURBATE)) {
           try {
             let vText = m3u8TextCache.get(variants[0].url) || "";
             if (!vText || !vText.includes("#EXTM3U")) {
@@ -763,6 +828,41 @@
     return null;
   }
 
+  function getStreamDedupKey(s) {
+    if (!s || !s.url) return "";
+    const u = String(s.url);
+    const clean = u.split("?")[0].split("#")[0].toLowerCase();
+    const h = s.height || 0;
+    if (IS_TOP_STRIPCHAT || IS_TOP_CHATURBATE || s.is_live) {
+      const mPath = clean.match(/\/hls\/([^/]+)\/(.+)$/);
+      if (mPath) {
+        return `live:${mPath[1]}:${h || mPath[2]}`;
+      }
+      if (h > 0) {
+        return `live:${h}p:${clean.split("/").pop()}`;
+      }
+    }
+    return clean;
+  }
+
+  function upsertSniffedStream(streamObj) {
+    if (!streamObj || !streamObj.url) return;
+    const key = getStreamDedupKey(streamObj);
+    const idx = sniffedStreams.findIndex((s) => s.url === streamObj.url || (key && getStreamDedupKey(s) === key));
+    if (idx < 0) {
+      sniffedStreams.push(streamObj);
+      safeSendMessage({ action: "STORE_STREAM", stream: streamObj });
+    } else {
+      const prev = sniffedStreams[idx];
+      const prevBw = prev.bandwidth || prev.bitrate || 0;
+      const nextBw = streamObj.bandwidth || streamObj.bitrate || 0;
+      if (nextBw >= prevBw || !prev.masterUrl) {
+        Object.assign(prev, streamObj);
+      }
+      safeSendMessage({ action: "STORE_STREAM", stream: prev });
+    }
+  }
+
   // Handle stream detected from any source
   async function handleStreamDetected(mediaPayload) {
     if (!mediaPayload || !mediaPayload.url) return;
@@ -783,22 +883,17 @@
 
     // Check if this URL is an HLS Master or Media Playlist
     if (isHls && !mediaPayload.is_variant) {
-      const dur = (activeVideo ? activeVideo.duration : 0) || mediaPayload.duration || 0;
+      const paramDur = (typeof mediaPayload.duration === "number" && Number.isFinite(mediaPayload.duration) && mediaPayload.duration > 0) ? mediaPayload.duration : 0;
+      const dur = getSafeVideoDuration() || paramDur;
       const variants = await parseM3u8Variants(u, dur);
       if (variants && variants.length > 0) {
-        variants.forEach((v) => {
-          const existingIdx = sniffedStreams.findIndex((s) => s.url === v.url);
-          if (existingIdx < 0) {
-            sniffedStreams.push(v);
-            safeSendMessage({ action: "STORE_STREAM", stream: v });
-          } else {
-            Object.assign(sniffedStreams[existingIdx], v);
-            safeSendMessage({ action: "STORE_STREAM", stream: sniffedStreams[existingIdx] });
-          }
-        });
+        variants.forEach((v) => upsertSniffedStream(v));
         if (activePanel && isMenuOpen) {
           renderDropdownMenu(activePanel);
         }
+        return;
+      }
+      if (m3u8TextCache.get(u) === "__AD_BLOCKED__") {
         return;
       }
     }
@@ -815,41 +910,44 @@
       }
     }
 
-    if (!sniffedStreams.some((s) => s.url === u)) {
-      const h = mediaPayload.height || (activeVideo ? activeVideo.videoHeight : 0) || 0;
-      const dur = mediaPayload.duration || (activeVideo ? activeVideo.duration : 0) || 0;
+    const h = mediaPayload.height || (activeVideo ? activeVideo.videoHeight : 0) || 0;
+    const isLiveStream = !!(mediaPayload.is_live || IS_TOP_CHATURBATE || IS_TOP_STRIPCHAT);
+    const paramDur2 = (typeof mediaPayload.duration === "number" && Number.isFinite(mediaPayload.duration) && mediaPayload.duration > 0) ? mediaPayload.duration : 0;
+    const dur = isLiveStream ? 0 : (paramDur2 || getSafeVideoDuration());
 
-      let bitrate = mediaPayload.bitrate || 0;
-      let size = mediaPayload.size || mediaPayload.filesize || -1;
-      if (size > 0 && dur > 0 && !bitrate) {
-        bitrate = Math.round((size * 8 / dur) / 1000);
-      }
+    let bitrate = safeFiniteInt(mediaPayload.bitrate, 0);
+    const rawSz = mediaPayload.size || mediaPayload.filesize || -1;
+    const size = (typeof rawSz === "number" && Number.isFinite(rawSz) && rawSz > 0) ? Math.round(rawSz) : -1;
+    if (size > 0 && dur > 0 && !bitrate) {
+      bitrate = Math.round((size * 8 / dur) / 1000);
+    }
 
-      const isLiveStream = mediaPayload.is_live || window.location.hostname.includes("chaturbate.com") || window.location.hostname.includes("stripchat.com");
+    const enriched = {
+      url: u,
+      masterUrl: mediaPayload.masterUrl || mediaPayload.master_url || "",
+      master_url: mediaPayload.masterUrl || mediaPayload.master_url || "",
+      pageUrl: mediaPayload.pageUrl || window.location.href,
+      initiator: mediaPayload.initiator || window.location.origin,
+      name: mediaPayload.name || (h ? `${h}p` : "Video"),
+      ext: mediaPayload.ext || (isHls ? "m3u8" : "mp4"),
+      mime: mediaPayload.mime || "",
+      height: h,
+      bitrate: bitrate,
+      size: size,
+      filesize: size,
+      total_bytes: size,
+      duration: dur,
+      is_hls: isHls,
+      is_dash: mediaPayload.is_dash || false,
+      is_stream: isHls || mediaPayload.is_dash || false,
+      is_live: isLiveStream,
+      m3u8Content: isLiveStream ? "" : (mediaPayload.m3u8Content || m3u8TextCache.get(u) || "")
+    };
 
-      const enriched = {
-        url: u,
-        name: mediaPayload.name || (h ? `${h}p` : "Video"),
-        ext: mediaPayload.ext || (isHls ? "mp4" : "mp4"),
-        mime: mediaPayload.mime || "",
-        height: h,
-        bitrate: bitrate,
-        size: size,
-        filesize: size,
-        duration: dur,
-        is_hls: isHls,
-        is_dash: mediaPayload.is_dash || false,
-        is_stream: isHls || mediaPayload.is_dash || false,
-        is_live: isLiveStream,
-        m3u8Content: mediaPayload.m3u8Content || m3u8TextCache.get(u) || ""
-      };
+    upsertSniffedStream(enriched);
 
-      sniffedStreams.push(enriched);
-      safeSendMessage({ action: "STORE_STREAM", stream: enriched });
-
-      if (activePanel && isMenuOpen) {
-        renderDropdownMenu(activePanel);
-      }
+    if (activePanel && isMenuOpen) {
+      renderDropdownMenu(activePanel);
     }
   }
 
@@ -1094,6 +1192,12 @@
     const targetUrl = getCleanTargetUrl();
     if (!targetUrl || isAdOrJunkMedia(targetUrl)) return;
 
+    // On live cam sites, if we already sniffed live HLS streams directly from the player,
+    // skip querying /api/media_info so we don't trigger redundant Cloudflare 503 scrapes.
+    if ((IS_TOP_STRIPCHAT || IS_TOP_CHATURBATE) && sniffedStreams.some((s) => !isFragment(s.url) && !isAdOrJunkMedia(s.url, s.name, s))) {
+      return;
+    }
+
     const cached = mediaInfoCache[targetUrl];
     if (!force && cached) {
       if (Array.isArray(cached.formats) && cached.formats.length > 0) return;
@@ -1243,6 +1347,24 @@
       showToast(activePanel, isLiveSite ? "Memulai perekaman di Zero..." : "Mengirim ke Zero Download Assistant...");
     }
 
+    // Check valid sniffed streams (HLS, direct MP4)
+    const validStreams = sniffedStreams.filter((s) => !isFragment(s.url) && !isAdOrJunkMedia(s.url, s.name, s));
+
+    // On live cam sites (Stripchat / Chaturbate), prefer live streams sniffed directly in the browser
+    // (which carry active session pkey/psch tokens & headers) over backend page scraping.
+    if (isLiveSite && validStreams.length > 0) {
+      const bestStream = [...validStreams].sort((a, b) => {
+        const aH = a.height || 0;
+        const bH = b.height || 0;
+        if (bH !== aH) return bH - aH;
+        return (b.bandwidth || 0) - (a.bandwidth || 0);
+      })[0];
+      if (bestStream) {
+        triggerStreamDownload(bestStream, title, bestStream.name || "Video");
+        return;
+      }
+    }
+
     // 1. Check probed yt-dlp formats
     if (cached && cached.formats && cached.formats.length > 0) {
       const bestVideo = [...cached.formats].sort((a, b) => {
@@ -1257,7 +1379,6 @@
     }
 
     // 2. Check valid sniffed streams (HLS, direct MP4)
-    const validStreams = sniffedStreams.filter((s) => !isFragment(s.url) && !isAdOrJunkMedia(s.url, s.name, s));
     if (validStreams.length > 0) {
       const bestStream = [...validStreams].sort((a, b) => {
         const aH = a.height || 0;
@@ -1363,12 +1484,19 @@
       // Sync any streams captured by background service worker
       safeSendMessage({ action: "GET_TAB_STREAMS" }, (resp) => {
         if (resp && resp.streams && resp.streams.length > 0) {
+          const curPath = window.location.pathname;
           resp.streams.forEach((s) => {
             const uLower = (s.url || "").toLowerCase();
             const ext = (s.ext || "").toLowerCase();
             const isFrag = ext.includes("ts") || ext.includes("mp2t") || uLower.endsWith(".ts") || uLower.includes(".ts?") || uLower.includes("/segment");
-            if (!isFrag && !isAdOrJunkMedia(s.url, s.name, s) && !sniffedStreams.some((existing) => existing.url === s.url)) {
-              sniffedStreams.push(s);
+            let samePage = true;
+            if ((IS_TOP_STRIPCHAT || IS_TOP_CHATURBATE) && s.pageUrl) {
+              try {
+                samePage = new URL(s.pageUrl).pathname === curPath;
+              } catch (e) {}
+            }
+            if (samePage && !isFrag && !isAdOrJunkMedia(s.url, s.name, s)) {
+              upsertSniffedStream(s);
             }
           });
           if (activePanel && isMenuOpen) {
@@ -1381,6 +1509,7 @@
         prefetchMediaInfo(true);
       }
       renderDropdownMenu(container);
+      menu.style.display = "";
       menu.classList.add("zero-menu-open");
       container.classList.add("zero-visible");
     } else {
@@ -1397,15 +1526,24 @@
     const targetUrl = getCleanTargetUrl();
     const cached = targetUrl ? mediaInfoCache[targetUrl] : null;
 
-    const durationSec = (cached && cached.duration) || (activeVideo ? activeVideo.duration : 0) || 0;
-    const durationStr = durationSec ? formatDuration(durationSec) : "";
+    const validStreams = sniffedStreams.filter((s) => !isFragment(s.url) && !isAdOrJunkMedia(s.url, s.name, s));
+    const isLiveContext = !!(
+      IS_TOP_STRIPCHAT ||
+      IS_TOP_CHATURBATE ||
+      (cached && cached.is_live) ||
+      validStreams.some((s) => s.is_live) ||
+      (activeVideo && activeVideo.duration === Infinity)
+    );
+    const cachedDur = (cached && typeof cached.duration === "number" && Number.isFinite(cached.duration) && cached.duration > 0) ? cached.duration : 0;
+    const durationSec = isLiveContext ? 0 : (cachedDur || getSafeVideoDuration());
+    const durationStr = durationSec > 0 ? formatDuration(durationSec) : "";
 
     // Sleek Compact Header (Zero Soft Chrome)
     const header = document.createElement("div");
     header.className = "zero-float-menu-header";
     header.innerHTML = `
       <span class="zero-float-header-label">Download video from this page:</span>
-      <span class="zero-float-header-meta">${durationStr ? `${CLOCK_ICON_SVG} ${durationStr}` : "Zero"}</span>
+      <span class="zero-float-header-meta">${isLiveContext ? "● LIVE" : (durationStr ? `${CLOCK_ICON_SVG} ${durationStr}` : "Krolix")}</span>
     `;
     menu.appendChild(header);
 
@@ -1420,9 +1558,9 @@
     menu.appendChild(titleBanner);
 
     const hasProbedFormats = cached && cached.formats && cached.formats.length > 0;
-    const validStreams = sniffedStreams.filter((s) => !isFragment(s.url) && !isAdOrJunkMedia(s.url, s.name, s));
+    const preferSniffedOnLive = (IS_TOP_STRIPCHAT || IS_TOP_CHATURBATE) && validStreams.length > 0;
 
-    if (hasProbedFormats) {
+    if (hasProbedFormats && !preferSniffedOnLive) {
       // Sort: Video (higher resolution first, MP4 before WEBM), then Audio
       const displayFormats = [...cached.formats].sort((a, b) => {
         if (a.has_video !== b.has_video) return a.has_video ? -1 : 1;
@@ -1495,15 +1633,23 @@
         menu.appendChild(item);
       });
     } else if (validStreams.length > 0 && !IS_YOUTUBE) {
-      // Sort sniffed streams: Highest resolution first, then highest bitrate/filesize
-      const sortedStreams = [...validStreams].sort((a, b) => {
+      // Sort sniffed streams: Highest resolution first, then highest bitrate/filesize; deduplicate per quality/stream
+      const dedupMap = new Map();
+      for (const st of validStreams) {
+        const dk = getStreamDedupKey(st) || st.url;
+        const prev = dedupMap.get(dk);
+        if (!prev || ((st.bandwidth || st.bitrate || 0) >= (prev.bandwidth || prev.bitrate || 0))) {
+          dedupMap.set(dk, st);
+        }
+      }
+      const sortedStreams = Array.from(dedupMap.values()).sort((a, b) => {
         const aH = a.height || 0;
         const bH = b.height || 0;
         if (bH !== aH) return bH - aH;
         const aBw = a.bandwidth || a.bitrate || 0;
         const bBw = b.bandwidth || b.bitrate || 0;
         if (bBw !== aBw) return bBw - aBw;
-        return (b.filesize || b.size || 0) - (a.filesize || a.size || 0);
+        return (safeFiniteInt(b.filesize, -1)) - (safeFiniteInt(a.filesize, -1));
       });
 
       sortedStreams.forEach((s) => {
@@ -1541,19 +1687,21 @@
           }
         }
 
+        const itemIsLive = !!(s.is_live || isLiveContext);
         // Bitrate calculation
-        let bitrateKbps = s.bitrate || (s.bandwidth ? Math.round(s.bandwidth / 1000) : 0);
-        if (!bitrateKbps && (s.filesize || s.size) > 0 && durationSec > 0) {
-          bitrateKbps = Math.round(((s.filesize || s.size) * 8 / durationSec) / 1000);
+        let bitrateKbps = safeFiniteInt(s.bitrate, 0) || (s.bandwidth ? Math.round(s.bandwidth / 1000) : 0);
+        const rawItemSz = (typeof s.filesize === "number" && Number.isFinite(s.filesize) && s.filesize > 0) ? s.filesize : ((typeof s.size === "number" && Number.isFinite(s.size) && s.size > 0) ? s.size : 0);
+        if (!itemIsLive && !bitrateKbps && rawItemSz > 0 && durationSec > 0) {
+          bitrateKbps = Math.round((rawItemSz * 8 / durationSec) / 1000);
         }
-        const bitrateStr = (bitrateKbps && bitrateKbps > 0) ? formatBitrate(bitrateKbps) : "";
+        const bitrateStr = (bitrateKbps && Number.isFinite(bitrateKbps) && bitrateKbps > 0) ? formatBitrate(bitrateKbps) : "";
 
-        // Size calculation
-        let bytes = (s.filesize && s.filesize > 0) ? s.filesize : ((s.size && s.size > 0) ? s.size : 0);
-        if (!bytes && bitrateKbps > 0 && durationSec > 0) {
+        // Size calculation (never compute size from duration for live streams!)
+        let bytes = itemIsLive ? 0 : rawItemSz;
+        if (!itemIsLive && !bytes && bitrateKbps > 0 && durationSec > 0) {
           bytes = Math.round((bitrateKbps * 1000 * durationSec) / 8);
         }
-        const sizeStr = bytes > 0 ? formatBytes(bytes) : (durationStr ? `${durationStr}` : "Auto MP4");
+        const sizeStr = itemIsLive ? "Live Stream" : (bytes > 0 ? formatBytes(bytes) : (durationStr ? `${durationStr}` : "Auto MP4"));
         const extStr = (s.ext || "mp4").toUpperCase();
 
         const item = document.createElement("div");
@@ -1571,8 +1719,12 @@
           </div>
         `;
 
+        item.addEventListener("mousedown", (e) => {
+          e.stopPropagation();
+        });
         item.addEventListener("click", (e) => {
           e.stopPropagation();
+          e.preventDefault();
           if (menu && menu.classList) menu.classList.remove("zero-menu-open");
           isMenuOpen = false;
           triggerStreamDownload(s, title, resLabel);
@@ -1690,15 +1842,15 @@
   }
 
   function formatBytes(bytes) {
-    if (!bytes || bytes <= 0) return "--";
+    if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes <= 0) return "--";
     const k = 1024;
     const sizes = ["B", "KB", "MB", "GB"];
-    const i = Math.floor(Math.log(bytes) / Math.log(k));
+    const i = Math.min(sizes.length - 1, Math.max(0, Math.floor(Math.log(bytes) / Math.log(k))));
     return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + " " + sizes[i];
   }
 
   function formatBitrate(kbps) {
-    if (!kbps || kbps <= 0) return "--";
+    if (typeof kbps !== "number" || !Number.isFinite(kbps) || kbps <= 0) return "--";
     if (kbps >= 1000) {
       return (kbps / 1000).toFixed(1) + " Mbps";
     }
@@ -1706,7 +1858,7 @@
   }
 
   function formatDuration(sec) {
-    if (!sec || sec <= 0) return "--:--";
+    if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) return "--:--";
     const totalSec = Math.floor(sec);
     const h = Math.floor(totalSec / 3600);
     const m = Math.floor((totalSec % 3600) / 60);
@@ -1821,8 +1973,34 @@
     }
 
     const streamVariants = (typeof sniffedStreams !== "undefined" && sniffedStreams)
-      ? sniffedStreams.filter((s) => s.is_hls || (s.url && s.url.includes(".m3u8")))
+      ? sniffedStreams
+          .filter((s) => s && (s.is_hls || (s.url && s.url.includes(".m3u8"))))
+          .slice(0, 12)
+          .map((s) => ({
+            url: s.url,
+            masterUrl: s.masterUrl || s.master_url || "",
+            master_url: s.masterUrl || s.master_url || "",
+            audio_url: s.audio_url || "",
+            label: s.label || s.name || (s.height ? `${s.height}p` : "Original"),
+            resolution: s.resolution || (s.height ? `${s.height}p` : ""),
+            display_name: s.display_name || "",
+            height: safeFiniteInt(s.height, 0),
+            width: safeFiniteInt(s.width, 0),
+            bitrate: safeFiniteInt(s.bitrate, 0) || (s.bandwidth ? safeFiniteInt(s.bandwidth / 1000, 0) : 0),
+            bandwidth: safeFiniteInt(s.bandwidth, 0),
+            filesize: isLive ? -1 : safeFiniteInt(s.filesize || s.size, -1),
+            total_bytes: isLive ? -1 : safeFiniteInt(s.total_bytes || s.filesize || s.size, -1),
+            duration: isLive ? 0 : safeFiniteInt(s.duration, 0),
+            ext: s.ext || "mp4",
+            is_hls: !!s.is_hls,
+            is_live: !!(isLive || s.is_live)
+          }))
       : [];
+
+    const rawStreamFs = (typeof stream.filesize === "number" && Number.isFinite(stream.filesize) && stream.filesize > 0)
+      ? stream.filesize
+      : ((typeof stream.size === "number" && Number.isFinite(stream.size) && stream.size > 0) ? stream.size : -1);
+    const safeFilesize = isLive ? -1 : safeFiniteInt(rawStreamFs, -1);
 
     safeSendMessage({
       action: "DOWNLOAD_MEDIA",
@@ -1833,13 +2011,13 @@
         pageUrl: window.location.href,
         referer: window.location.href,
         filename: filename,
-        filesize: (stream.filesize && stream.filesize > 0) ? stream.filesize : (stream.size && stream.size > 0 ? stream.size : -1),
-        height: stream.height || 0,
-        width: stream.width || 0,
+        filesize: safeFilesize,
+        height: safeFiniteInt(stream.height, 0),
+        width: safeFiniteInt(stream.width, 0),
         resolution: stream.resolution || (stream.height ? `${stream.height}p` : ""),
-        bitrate: stream.bitrate || (stream.bandwidth ? Math.round(stream.bandwidth / 1000) : 0),
-        bandwidth: stream.bandwidth || 0,
-        duration: stream.duration || 0,
+        bitrate: safeFiniteInt(stream.bitrate, 0) || (stream.bandwidth ? safeFiniteInt(stream.bandwidth / 1000, 0) : 0),
+        bandwidth: safeFiniteInt(stream.bandwidth, 0),
+        duration: isLive ? 0 : safeFiniteInt(stream.duration, 0),
         title: cleanTitle,
         is_media: true,
         is_hls: isHls,
@@ -1851,7 +2029,7 @@
       if (!isExtensionValid()) return;
       if (response && response.success === false) {
         if (activePanel) {
-          showToast(activePanel, "Pastikan Krolix terpasang di PC", true);
+          showToast(activePanel, "Pastikan Krolix berjalan / terpasang di PC", true);
         }
       }
     });
@@ -1916,7 +2094,7 @@
     if (activePanel) {
       isMenuOpen = false;
       const menu = activePanel.querySelector(".zero-float-menu");
-      if (menu) menu.style.display = "none";
+      if (menu && menu.classList) menu.classList.remove("zero-menu-open");
       hidePanel(activePanel, true);
     }
   });

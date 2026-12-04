@@ -78,6 +78,8 @@ def is_ad_or_junk_media(url: str, name: str = "", height: int = 0) -> bool:
     n = (name or "").lower()
     full = f"{u} {n}"
 
+    if any(p in u for p in ("/cpa/", "/advert/", "/mouflon-advert/")):
+        return True
     if any(p in full for p in AD_OR_JUNK_PATTERNS):
         return True
     if any(ad in u for ad in AD_DOMAINS_AND_KEYWORDS):
@@ -288,128 +290,215 @@ class MediaGrabber:
             return None, str(e)
 
     @staticmethod
-    def extract_stripchat_direct(url: str) -> Tuple[Optional[dict], Optional[str]]:
+    def extract_stripchat_direct(url: str, headers: Optional[dict] = None) -> Tuple[Optional[dict], Optional[str]]:
         """
-        Direct native Stripchat edge HLS stream extractor from webpage preloaded state.
-        Fast, resilient, and checks online/offline/private status accurately.
+        Direct native Stripchat edge HLS stream extractor via cam API & webpage preloaded state.
+        Forwards browser cookies/UA when available and handles Cloudflare 503/403 gracefully.
         """
-        m = re.search(r'stripchat\.(?:com|org|me)/(?:b/)?([a-zA-Z0-9_\-]+)', url, re.I)
+        m = re.search(r'stripchat\.(?:com|org|me|live|global)/(?:b/)?([a-zA-Z0-9_\-@]+)', url, re.I)
         if not m:
             return None, None
         username = m.group(1)
-        if username.lower() in ["tags", "auth", "accounts", "terms", "privacy", "categories", "login", "signup"]:
+        if username.lower() in ["tags", "auth", "accounts", "terms", "privacy", "categories", "login", "signup", "api"]:
             return None, None
 
-        try:
-            html = ""
+        caller_headers = dict(headers or {})
+        ua = (
+            caller_headers.get("User-Agent")
+            or caller_headers.get("user-agent")
+            or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+        )
+        cookie_hdr = caller_headers.get("Cookie") or caller_headers.get("cookie") or ""
+
+        base_headers = {
+            "User-Agent": ua,
+            "Accept-Language": "en-US,en;q=0.9",
+            "Referer": f"https://stripchat.com/{username}",
+            "Origin": "https://stripchat.com",
+        }
+        if cookie_hdr:
+            base_headers["Cookie"] = cookie_hdr
+
+        last_http_status = 0
+        last_err_text = ""
+
+        def _fetch_stripchat(target_url: str, accept_hdr: str) -> str:
+            nonlocal last_http_status, last_err_text
+            req_hdrs = dict(base_headers)
+            req_hdrs["Accept"] = accept_hdr
+
+            # 1. Try curl_cffi Chrome TLS impersonation if installed (handles Cloudflare TLS checks)
             try:
-                req = urllib.request.Request(
-                    f"https://stripchat.com/{username}",
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                        "Accept-Language": "en-US,en;q=0.9",
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-                    }
-                )
+                import curl_cffi.requests as cr
+                c_resp = cr.get(target_url, headers=req_hdrs, impersonate="chrome", verify=False, timeout=10)
+                if c_resp.status_code == 200 and c_resp.text:
+                    return c_resp.text
+                if c_resp.status_code >= 400:
+                    last_http_status = c_resp.status_code
+            except Exception:
+                pass
+
+            # 2. Standard urllib fast path (also unit-test mockable)
+            try:
+                req = urllib.request.Request(target_url, headers=req_hdrs)
                 ssl_ctx = ssl.create_default_context()
                 ssl_ctx.check_hostname = False
                 ssl_ctx.verify_mode = ssl.CERT_NONE
                 with urllib.request.urlopen(req, timeout=10, context=ssl_ctx) as resp:
-                    html = resp.read().decode("utf-8", errors="ignore")
-            except Exception:
+                    return resp.read().decode("utf-8", errors="ignore")
+            except urllib.error.HTTPError as he:
+                last_http_status = he.code
+                last_err_text = str(he)
+            except Exception as ue:
+                last_err_text = str(ue)
+
+            # 3. DPI-bypass fallback
+            try:
                 from .hls_downloader import fetch_url_with_dpi_bypass
-                raw_html, _ = fetch_url_with_dpi_bypass(
-                    f"https://stripchat.com/{username}",
-                    headers={
-                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-                        "Accept-Language": "en-US,en;q=0.9",
-                        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-                    },
-                    timeout=12
-                )
-                if raw_html:
-                    html = raw_html.decode("utf-8", errors="ignore")
+                raw_data, _ = fetch_url_with_dpi_bypass(target_url, headers=req_hdrs, timeout=12)
+                if raw_data:
+                    return raw_data.decode("utf-8", errors="ignore")
+            except urllib.error.HTTPError as he2:
+                last_http_status = he2.code
+                last_err_text = str(he2)
+            except Exception as de:
+                if "503" in str(de):
+                    last_http_status = 503
+                elif "403" in str(de):
+                    last_http_status = 403
+                last_err_text = str(de)
 
-            pos = html.find("window.__PRELOADED_STATE__")
-            if pos == -1:
-                return None, None
-            start = html.find("=", pos) + 1
-            end = html.find("</script>", start)
-            if end == -1:
-                return None, None
-            data = json.loads(html[start:end].strip().rstrip(";"))
+            return ""
 
-            view_cam = data.get("viewCam") or {}
-            model = view_cam.get("model") or {}
-            if not model:
-                return None, f"'{username}' bukan broadcaster atau tidak ditemukan."
-            is_live = bool(model.get("isLive", False))
-            status = model.get("status", "off")
-            show = view_cam.get("show")
-
-            # Check if currently inside a private/group/paid show
+        try:
+            model_id = None
+            stream_name = None
+            is_live = False
+            status = "off"
             is_private = False
-            if isinstance(show, dict) and not show.get("endedAt"):
-                if show.get("mode") in ("private", "groupShow", "p2p", "ticket"):
-                    is_private = True
-            if status in ("private", "p2p", "group"):
-                is_private = True
+            fallback_domains: List[str] = []
+            thumb = ""
+
+            # Step A: Try Stripchat JSON cam API first
+            api_url = f"https://stripchat.com/api/front/v2/models/username/{urllib.parse.quote(username)}/cam"
+            api_text = _fetch_stripchat(api_url, "application/json, text/plain, */*")
+            if api_text and api_text.lstrip().startswith("{"):
+                try:
+                    api_data = json.loads(api_text)
+                    user_wrap = api_data.get("user") or {}
+                    user_obj = user_wrap.get("user") if isinstance(user_wrap.get("user"), dict) else user_wrap
+                    cam_obj = api_data.get("cam") or {}
+                    if isinstance(user_obj, dict) and (user_obj.get("id") or cam_obj.get("streamName")):
+                        model_id = user_obj.get("id") or cam_obj.get("modelId")
+                        stream_name = cam_obj.get("streamName") or (str(model_id) if model_id else None)
+                        status = str(user_obj.get("status") or "off")
+                        is_live = bool(user_obj.get("isLive") or status == "public" or cam_obj.get("isCamAvailable"))
+                        show = cam_obj.get("show")
+                        if isinstance(show, dict) and not show.get("endedAt"):
+                            if show.get("mode") in ("private", "groupShow", "p2p", "ticket"):
+                                is_private = True
+                        if status in ("private", "p2p", "group"):
+                            is_private = True
+                        thumb = user_obj.get("snapshotUrl") or ""
+                except Exception:
+                    pass
+
+            # Step B: Fallback to webpage HTML window.__PRELOADED_STATE__ for config/domains or if API was blocked
+            if not stream_name or not fallback_domains:
+                html = _fetch_stripchat(
+                    f"https://stripchat.com/{username}",
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                )
+                pos = html.find("window.__PRELOADED_STATE__") if html else -1
+                if pos != -1:
+                    start = html.find("=", pos) + 1
+                    end = html.find("</script>", start)
+                    if end != -1:
+                        data = json.loads(html[start:end].strip().rstrip(";"))
+                        view_cam = data.get("viewCam") or {}
+                        model = view_cam.get("model") or {}
+                        if not model and not model_id:
+                            return None, f"'{username}' bukan broadcaster atau tidak ditemukan."
+                        if model and not model_id:
+                            model_id = model.get("id")
+                            stream_name = stream_name or (str(model_id) if model_id else None)
+                            is_live = bool(model.get("isLive", False))
+                            status = model.get("status", "off")
+                            show = view_cam.get("show")
+                            if isinstance(show, dict) and not show.get("endedAt"):
+                                if show.get("mode") in ("private", "groupShow", "p2p", "ticket"):
+                                    is_private = True
+                            if status in ("private", "p2p", "group"):
+                                is_private = True
+                            thumb = thumb or model.get("snapshotUrl") or ""
+
+                        cfg_v3 = data.get("configV3") or {}
+                        init_common = cfg_v3.get("initialCommon") or {}
+                        static_feat = (cfg_v3.get("static") or {}).get("featureSettings") or {}
+
+                        common_host = init_common.get("hlsStreamHost") or init_common.get("defaultHlsStreamHost")
+                        if common_host and common_host not in fallback_domains:
+                            fallback_domains.append(common_host)
+                        for h_val in (init_common.get("hlsStreamHosts", {}) or {}).values():
+                            if h_val and h_val not in fallback_domains:
+                                fallback_domains.append(h_val)
+                        hls_fallback = static_feat.get("hlsFallback", {}) or {}
+                        for dom in hls_fallback.get("fallbackDomains", []):
+                            if dom and dom not in fallback_domains:
+                                fallback_domains.append(dom)
+
+            if not model_id and not stream_name:
+                if last_http_status in (503, 403):
+                    return None, (
+                        "Stripchat memblokir akses langsung dengan HTTP Error "
+                        f"{last_http_status} (proteksi Cloudflare/anti-bot).\n\n"
+                        "Buka halaman model di browser Chrome dan klik tombol 'Record Live Stream' "
+                        "atau ikon ekstensi Krolix setelah video diputar agar stream .m3u8 diambil langsung dari sesi browser."
+                    )
+                if last_err_text:
+                    return None, last_err_text
+                return None, None
 
             if not is_live:
                 return None, f"Model '{username}' saat ini OFFLINE. Broadcaster belum memulai siaran langsung."
             if is_private:
                 return None, f"Model '{username}' sedang dalam sesi Private Show (berbayar)."
 
-            model_id = model.get("id")
-            if not model_id:
-                return None, "Tidak dapat menemukan ID model Stripchat."
-
-            # Find fallbackDomains or hlsStreamHost across config versions
-            fallback_domains = []
-            cfg_v3 = data.get("configV3") or {}
-            init_common = cfg_v3.get("initialCommon") or {}
-            static_feat = (cfg_v3.get("static") or {}).get("featureSettings") or {}
-            feat_cfg = (data.get("featuresConfig") or {}).get("features") or {}
-
-            common_host = init_common.get("hlsStreamHost") or init_common.get("defaultHlsStreamHost")
-            if common_host and common_host not in fallback_domains:
-                fallback_domains.append(common_host)
-
-            for h_val in (init_common.get("hlsStreamHosts", {}) or {}).values():
-                if h_val and h_val not in fallback_domains:
-                    fallback_domains.append(h_val)
-
-            hls_fallback = static_feat.get("hlsFallback", {}) or {}
-            for dom in hls_fallback.get("fallbackDomains", []):
-                if dom and dom not in fallback_domains:
-                    fallback_domains.append(dom)
-
-            for default_host in ["doppiocdn.media", "doppiocdn.com", "doppiocdn.net", "doppiocdn1.com", "doppiocdn2.com", "stripcdn.com", "stripchat.com"]:
+            stream_id = stream_name or model_id
+            for default_host in ["doppiocdn.live", "doppiocdn.media", "doppiocdn.com", "doppiocdn.net", "doppiocdn1.com", "doppiocdn2.com", "stripcdn.com", "stripchat.com"]:
                 if default_host not in fallback_domains:
                     fallback_domains.append(default_host)
 
             stream_headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+                "User-Agent": ua,
                 "Referer": f"https://stripchat.com/{username}",
                 "Origin": "https://stripchat.com",
                 "page_url": f"https://stripchat.com/{username}",
                 "is_live": "true"
             }
+            if cookie_hdr:
+                stream_headers["Cookie"] = cookie_hdr
 
-            # Construct HLS master URL
             variants = []
+            m3u8_url = f"https://edge-hls.{fallback_domains[0]}/hls/{stream_id}/master/{stream_id}_auto.m3u8?psch=v1&pkey=B0p93vi8Uj6AYyZb"
             for host in fallback_domains:
-                m3u8_url = f"https://edge-hls.{host}/hls/{model_id}/master/{model_id}_auto.m3u8?pkey=B0p93vi8Uj6AYyZb"
-                try:
-                    v = MediaGrabber.parse_m3u8_playlist(m3u8_url, f"Stripchat Live - {username}", headers=stream_headers)
-                    if v:
-                        variants = v
-                        break
-                except Exception:
+                clean_host = str(host).replace("https://", "").replace("http://", "").replace("edge-hls.", "").split("/")[0]
+                if not clean_host:
                     continue
+                for qs in ("psch=v1&pkey=B0p93vi8Uj6AYyZb", "pkey=B0p93vi8Uj6AYyZb"):
+                    cand_url = f"https://edge-hls.{clean_host}/hls/{stream_id}/master/{stream_id}_auto.m3u8?{qs}"
+                    try:
+                        v = MediaGrabber.parse_m3u8_playlist(cand_url, f"Stripchat Live - {username}", headers=stream_headers)
+                        if v and len(v) > 0 and (len(v) > 1 or v[0].get("format_id") != "original"):
+                            m3u8_url = cand_url
+                            variants = v
+                            break
+                    except Exception:
+                        continue
+                if variants:
+                    break
 
             if not variants:
-                m3u8_url = f"https://edge-hls.doppiocdn.com/hls/{model_id}/master/{model_id}_auto.m3u8?pkey=B0p93vi8Uj6AYyZb"
                 variants = [{
                     'format_id': 'original',
                     'label': 'Live Stream (Original)',
@@ -427,7 +516,7 @@ class MediaGrabber:
                     'is_live': True
                 }]
 
-            thumb = model.get("snapshotUrl") or f"https://img.strpst.com/thumbs/{model_id}/thumb.jpg"
+            thumb = thumb or f"https://img.strpst.com/thumbs/{model_id or stream_id}/thumb.jpg"
             return {
                 "title": f"Stripchat - {username} (Live)",
                 "thumbnail": thumb,
@@ -507,7 +596,7 @@ class MediaGrabber:
 
         # If direct Stripchat URL, try high-speed native extractor first
         if "stripchat" in clean_url.lower():
-            sc_info, sc_err = MediaGrabber.extract_stripchat_direct(clean_url)
+            sc_info, sc_err = MediaGrabber.extract_stripchat_direct(clean_url, headers=headers)
             if sc_info:
                 return sc_info, None
             elif sc_err:
@@ -536,6 +625,13 @@ class MediaGrabber:
         # 1. Try python library yt_dlp directly
         try:
             import yt_dlp
+            ydl_http_headers = {
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            }
+            if isinstance(headers, dict):
+                for hk, hv in headers.items():
+                    if hk.lower() in ('user-agent', 'referer', 'cookie', 'origin', 'accept-language') and hv:
+                        ydl_http_headers[hk] = str(hv)
             ydl_opts = {
                 'quiet': True,
                 'no_warnings': True,
@@ -544,9 +640,7 @@ class MediaGrabber:
                 'extract_flat': False,
                 'socket_timeout': 15,
                 'nocheckcertificate': True,
-                'http_headers': {
-                    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-                }
+                'http_headers': ydl_http_headers
             }
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(clean_url, download=False)

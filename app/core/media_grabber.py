@@ -498,7 +498,13 @@ class MediaGrabber:
                 if variants:
                     break
 
-            if not variants:
+            if variants:
+                for fmt in variants:
+                    fmt["is_live"] = True
+                    fmt["duration"] = 0
+                    fmt["filesize"] = -1
+                    fmt["total_bytes"] = -1
+            else:
                 variants = [{
                     'format_id': 'original',
                     'label': 'Live Stream (Original)',
@@ -506,7 +512,8 @@ class MediaGrabber:
                     'height': 720,
                     'bitrate': 0,
                     'duration': 0,
-                    'filesize': 0,
+                    'filesize': -1,
+                    'total_bytes': -1,
                     'url': m3u8_url,
                     'has_video': True,
                     'has_audio': True,

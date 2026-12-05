@@ -1227,7 +1227,8 @@
   function createPanel() {
     const isLiveSite = window.location.hostname.includes("chaturbate.com") || window.location.hostname.includes("stripchat.com");
     const container = document.createElement("div");
-    container.className = "zero-float-container";
+    container.className = isLiveSite ? "zero-float-container zero-live-mode" : "zero-float-container";
+    container.setAttribute("data-krolix-panel", "1");
     const mainIconSvg = isLiveSite
       ? `<svg viewBox="0 0 24 24" width="14" height="14" fill="#f87171"><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="9" stroke="#f87171" stroke-width="2" fill="none"/></svg>`
       : DOWNLOAD_ICON_SVG;
@@ -1238,7 +1239,7 @@
       <div class="zero-float-bar">
         <span class="zero-float-drag" title="Drag to reposition">${DRAG_ICON_SVG}</span>
         <div class="zero-float-main-btn" title="${barTitle}">
-          <span class="zero-float-icon">${mainIconSvg}</span>
+          <span class="zero-float-icon${isLiveSite ? " zero-live-dot" : ""}">${mainIconSvg}</span>
           <span class="zero-float-text">${mainText}</span>
         </div>
         <div class="zero-float-dropdown-toggle" title="Select format / quality">▼</div>
@@ -1344,7 +1345,7 @@
     const cached = targetUrl ? mediaInfoCache[targetUrl] : null;
 
     if (activePanel) {
-      showToast(activePanel, isLiveSite ? "Memulai perekaman di Zero..." : "Mengirim ke Zero Download Assistant...");
+      showToast(activePanel, isLiveSite ? "Memulai perekaman di Krolix..." : "Mengirim ke Krolix Download Assistant...");
     }
 
     // Check valid sniffed streams (HLS, direct MP4)
@@ -1410,22 +1411,19 @@
 
     if (isDrmProtected) {
       if (activePanel) {
-        showToast(activePanel, "Video ini dilindungi enkripsi DRM (Widevine) dan tidak dapat diunduh.", 3500);
+        showToast(activePanel, "Video ini dilindungi enkripsi DRM (Widevine) dan tidak dapat diunduh.", true, 3500);
       }
       return;
     }
 
-    // 4. Fallback: forward page URL to Zero desktop app to probe & record/download directly
-    safeSendMessage({
-      action: "DOWNLOAD_MEDIA",
-      data: {
-        url: targetUrl || window.location.href,
-        pageUrl: window.location.href,
-        title: title,
-        is_live: isLiveSite,
-        open_grabber: true
-      }
-    });
+    // 4. Fallback: forward page URL to Krolix desktop app to probe & record/download directly
+    sendDownloadRequest({
+      url: targetUrl || window.location.href,
+      pageUrl: window.location.href,
+      title: title,
+      is_live: isLiveSite,
+      open_grabber: true
+    }, isLiveSite ? "Memulai perekaman di Krolix..." : "Membuka Krolix...");
   }
 
   function makeDraggable(container) {
@@ -1436,7 +1434,8 @@
     let initialLeft = 0;
     let initialTop = 0;
 
-    dragHandle.addEventListener("mousedown", (e) => {
+    dragHandle.addEventListener("pointerdown", (e) => {
+      if (e.button !== undefined && e.button !== 0) return;
       isDragging = true;
       startX = e.clientX;
       startY = e.clientY;
@@ -1448,7 +1447,7 @@
       e.stopPropagation();
     });
 
-    window.addEventListener("mousemove", (e) => {
+    window.addEventListener("pointermove", (e) => {
       if (!isDragging) return;
       const dx = e.clientX - startX;
       const dy = e.clientY - startY;
@@ -1457,7 +1456,7 @@
       container.style.right = "auto";
     });
 
-    window.addEventListener("mouseup", () => {
+    window.addEventListener("pointerup", () => {
       if (isDragging) isDragging = false;
     });
   }
@@ -1869,69 +1868,54 @@
     return `${m}:${s < 10 ? "0" : ""}${s}`;
   }
 
-  // Trigger download for a selected format
-  function triggerFormatDownload(fmt, title, targetUrl) {
+  function sendDownloadRequest(data, loadingMsg = "Membuka Krolix...", fallbackErrMsg = "Pastikan Krolix berjalan / terpasang di PC") {
     if (!isExtensionValid()) {
       cleanupOrphanedScript();
       return;
     }
-    if (activePanel) {
-      showToast(activePanel, "Membuka Krolix...");
+    if (activePanel && loadingMsg) {
+      showToast(activePanel, loadingMsg);
     }
-
-    const cleanTitle = title.replace(/[\\/*?:"<>|]/g, "_");
-    const ext = fmt.ext || (fmt.has_video ? "mp4" : "m4a");
-    const filename = `${cleanTitle} (${fmt.label}).${ext}`;
 
     safeSendMessage({
       action: "DOWNLOAD_MEDIA",
-      data: {
-        url: fmt.url,
-        pageUrl: window.location.href,
-        filename: filename,
-        filesize: fmt.filesize || -1,
-        title: cleanTitle,
-        companion_audio: fmt.companion_audio || null,
-        format_id: fmt.format_id || "",
-        is_media: true
-      }
+      data: data
     }, (response) => {
       if (!isExtensionValid()) return;
-      if (response && response.success === false) {
-        if (activePanel) {
-          showToast(activePanel, "Pastikan Krolix terpasang di PC", true);
-        }
+      if (response && response.success === false && activePanel) {
+        const msg = (response.error && String(response.error).trim()) || fallbackErrMsg;
+        showToast(activePanel, msg, true, 3200);
       }
     });
   }
 
-  function triggerDirectDownload(directUrl, filename, filesize) {
-    if (!isExtensionValid()) {
-      cleanupOrphanedScript();
-      return;
-    }
-    if (activePanel) {
-      showToast(activePanel, "Membuka Krolix...");
-    }
+  // Trigger download for a selected format
+  function triggerFormatDownload(fmt, title, targetUrl) {
+    const cleanTitle = title.replace(/[\\/*?:"<>|]/g, "_");
+    const ext = fmt.ext || (fmt.has_video ? "mp4" : "m4a");
+    const filename = `${cleanTitle} (${fmt.label}).${ext}`;
 
-    safeSendMessage({
-      action: "DOWNLOAD_MEDIA",
-      data: {
-        url: directUrl,
-        pageUrl: window.location.href,
-        filename: filename,
-        filesize: filesize || -1,
-        title: filename,
-        is_media: true
-      }
-    }, (response) => {
-      if (!isExtensionValid()) return;
-      if (response && response.success === false) {
-        if (activePanel) {
-          showToast(activePanel, "Pastikan Krolix terpasang di PC", true);
-        }
-      }
-    });
+    sendDownloadRequest({
+      url: fmt.url,
+      pageUrl: window.location.href,
+      filename: filename,
+      filesize: fmt.filesize || -1,
+      title: cleanTitle,
+      companion_audio: fmt.companion_audio || null,
+      format_id: fmt.format_id || "",
+      is_media: true
+    }, "Membuka Krolix...", "Pastikan Krolix terpasang di PC");
+  }
+
+  function triggerDirectDownload(directUrl, filename, filesize) {
+    sendDownloadRequest({
+      url: directUrl,
+      pageUrl: window.location.href,
+      filename: filename,
+      filesize: filesize || -1,
+      title: filename,
+      is_media: true
+    }, "Membuka Krolix...", "Pastikan Krolix terpasang di PC");
   }
 
   function triggerStreamDownload(stream, title, label) {
@@ -1944,10 +1928,6 @@
       window.location.hostname.includes("chaturbate.com") ||
       window.location.hostname.includes("stripchat.com")
     );
-
-    if (activePanel) {
-      showToast(activePanel, isLive ? "Memulai perekaman di Krolix..." : "Membuka Krolix...");
-    }
 
     const cleanTitle = (title || (isLive ? "Live Stream" : "Video")).replace(/[\\/*?:"<>|]/g, "_").trim();
     const isHls = !!(isLive || stream.is_hls || stream.ext === "m3u8" || (stream.url && stream.url.toLowerCase().includes(".m3u8")));
@@ -2002,47 +1982,37 @@
       : ((typeof stream.size === "number" && Number.isFinite(stream.size) && stream.size > 0) ? stream.size : -1);
     const safeFilesize = isLive ? -1 : safeFiniteInt(rawStreamFs, -1);
 
-    safeSendMessage({
-      action: "DOWNLOAD_MEDIA",
-      data: {
-        url: stream.url,
-        masterUrl: stream.masterUrl || "",
-        fallbackUrls: fallbackUrls,
-        pageUrl: window.location.href,
-        referer: window.location.href,
-        filename: filename,
-        filesize: safeFilesize,
-        height: safeFiniteInt(stream.height, 0),
-        width: safeFiniteInt(stream.width, 0),
-        resolution: stream.resolution || (stream.height ? `${stream.height}p` : ""),
-        bitrate: safeFiniteInt(stream.bitrate, 0) || (stream.bandwidth ? safeFiniteInt(stream.bandwidth / 1000, 0) : 0),
-        bandwidth: safeFiniteInt(stream.bandwidth, 0),
-        duration: isLive ? 0 : safeFiniteInt(stream.duration, 0),
-        title: cleanTitle,
-        is_media: true,
-        is_hls: isHls,
-        is_live: isLive,
-        variants: streamVariants,
-        requestHeaders: stream.requestHeaders || null
-      }
-    }, (response) => {
-      if (!isExtensionValid()) return;
-      if (response && response.success === false) {
-        if (activePanel) {
-          showToast(activePanel, "Pastikan Krolix berjalan / terpasang di PC", true);
-        }
-      }
-    });
+    sendDownloadRequest({
+      url: stream.url,
+      masterUrl: stream.masterUrl || "",
+      fallbackUrls: fallbackUrls,
+      pageUrl: window.location.href,
+      referer: window.location.href,
+      filename: filename,
+      filesize: safeFilesize,
+      height: safeFiniteInt(stream.height, 0),
+      width: safeFiniteInt(stream.width, 0),
+      resolution: stream.resolution || (stream.height ? `${stream.height}p` : ""),
+      bitrate: safeFiniteInt(stream.bitrate, 0) || (stream.bandwidth ? safeFiniteInt(stream.bandwidth / 1000, 0) : 0),
+      bandwidth: safeFiniteInt(stream.bandwidth, 0),
+      duration: isLive ? 0 : safeFiniteInt(stream.duration, 0),
+      title: cleanTitle,
+      is_media: true,
+      is_hls: isHls,
+      is_live: isLive,
+      variants: streamVariants,
+      requestHeaders: stream.requestHeaders || null
+    }, isLive ? "Memulai perekaman di Krolix..." : "Membuka Krolix...");
   }
 
-  function showToast(container, text, isError = false) {
+  function showToast(container, text, isError = false, durationMs = 2600) {
     const existing = container.querySelector(".zero-float-toast");
     if (existing) existing.remove();
 
     const toast = document.createElement("div");
     toast.className = "zero-float-toast";
     if (isError) {
-      toast.style.borderColor = "rgba(239, 68, 68, 0.4)";
+      toast.style.borderColor = "rgba(239, 68, 68, 0.45)";
       toast.style.color = "#fca5a5";
     }
     toast.innerText = text;
@@ -2050,7 +2020,7 @@
 
     setTimeout(() => {
       toast.remove();
-    }, 2400);
+    }, durationMs);
   }
 
   function isFullscreen() {
@@ -2252,8 +2222,13 @@
 
     scanPerformanceEntries();
 
-    if (activeVideo && isAdVideoElement(activeVideo)) {
-      if (activePanel) hidePanel(activePanel, true);
+    if (activePanel && !activePanel.isConnected && activeVideo && activeVideo.isConnected) {
+      attachPanelToVideo(activeVideo, true);
+    }
+
+    if (activeVideo && (!activeVideo.isConnected || isAdVideoElement(activeVideo))) {
+      if (activePanel && isAdVideoElement(activeVideo)) hidePanel(activePanel, true);
+      if (!activeVideo.isConnected) activeVideo = null;
     }
 
     const videos = document.querySelectorAll("video");

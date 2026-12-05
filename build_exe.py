@@ -101,7 +101,7 @@ def build_native_engine(project_dir: str) -> bool:
             f"/out:{com_dll}",
             com_cs
         ]
-        res_com = subprocess.run(cmd_com, capture_output=True, text=True)
+        res_com = subprocess.run(cmd_com, capture_output=True, text=True, timeout=30)
         if res_com.returncode == 0 and os.path.exists(com_dll):
             print(f"[*] KrolixComBridge.dll compiled successfully: {com_dll}")
         else:
@@ -116,11 +116,11 @@ def build_native_engine(project_dir: str) -> bool:
         f"/out:{out_exe}",
         cs_file
     ]
-    res = subprocess.run(cmd, capture_output=True, text=True)
+    res = subprocess.run(cmd, capture_output=True, text=True, timeout=30)
     if res.returncode == 0 and os.path.exists(out_exe):
         print(f"[*] KrolixNativeEngine compiled successfully: {out_exe}")
         try:
-            subprocess.run([out_exe, "register"], capture_output=True)
+            subprocess.run([out_exe, "register"], capture_output=True, timeout=10)
             print("[*] COM Server & CLI registered.")
         except Exception:
             pass
@@ -207,57 +207,18 @@ def get_special_folder(folder_name: str) -> str:
 
 def purge_windows_icon_cache():
     """
-    Terminates Windows Explorer, deletes the binary iconcache and thumbcache files,
-    restarts Windows Explorer, and sends SHChangeNotify so all exe & shortcut icons
-    refresh immediately to show the new rabbit mascot.
+    Notifies Windows Shell to refresh cached icons without terminating explorer.exe,
+    preventing a blank desktop/taskbar when builds run inside restricted shells.
     """
     try:
-        print("[*] Performing deep Windows Explorer icon cache purge...")
-        subprocess.run(["taskkill", "/F", "/IM", "explorer.exe"], capture_output=True)
-        import time
-        time.sleep(0.5)
-
-        local_app = os.environ.get("LOCALAPPDATA", "")
-        # Remove IconCache.db
-        old_ic = os.path.join(local_app, "IconCache.db")
-        if os.path.exists(old_ic):
-            try:
-                os.remove(old_ic)
-            except Exception:
-                pass
-
-        # Remove iconcache*.db and thumbcache*.db in Explorer
-        exp_cache = os.path.join(local_app, "Microsoft", "Windows", "Explorer")
-        if os.path.exists(exp_cache):
-            import glob
-            for pat in ["iconcache*.db", "thumbcache*.db"]:
-                for f in glob.glob(os.path.join(exp_cache, pat)):
-                    try:
-                        os.remove(f)
-                    except Exception:
-                        pass
-
-        # Restart explorer (use WMI to ensure explorer launches independently outside any job object)
-        restarted = False
-        try:
-            cmd = ['powershell', '-NoProfile', '-Command', r'([wmiclass]"win32_process").Create("C:\Windows\explorer.exe")']
-            res = subprocess.run(cmd, capture_output=True, text=True)
-            if "ReturnValue" in res.stdout and "0" in res.stdout:
-                restarted = True
-        except Exception:
-            pass
-        if not restarted:
-            flags = 0x00000008 | 0x01000000 if sys.platform == "win32" else 0
-            subprocess.Popen(["explorer.exe"], creationflags=flags)
-        time.sleep(1.0)
-
-        # Notify Shell
+        print("[*] Refreshing Windows Explorer icon cache...")
+        # Notify Shell safely without killing explorer.exe
         import ctypes
         ctypes.windll.shell32.SHChangeNotify(0x08000000, 0x0000, None, None)
-        subprocess.run(["ie4uinit.exe", "-show"], capture_output=True, check=False)
-        print("[*] Windows icon cache purged and rebuilt successfully.")
+        subprocess.run(["ie4uinit.exe", "-show"], capture_output=True, check=False, timeout=8)
+        print("[*] Windows icon cache refreshed successfully.")
     except Exception as e:
-        print(f"[!] Warning purging icon cache: {e}")
+        print(f"[!] Warning refreshing icon cache: {e}")
 
 def build():
     project_dir = os.path.dirname(os.path.abspath(__file__))
@@ -279,14 +240,14 @@ def build():
     print("\n[0/4] Terminating any running application processes...")
     for proc in ["Krolix.exe", "Krolix_Setup.exe", "Vortex.exe", "Vortex_Setup.exe", "KrolixNativeEngine.exe", "ffmpeg.exe", "aria2c.exe"]:
         try:
-            subprocess.run(["taskkill", "/F", "/IM", proc], capture_output=True)
+            subprocess.run(["taskkill", "/F", "/IM", proc], capture_output=True, timeout=8)
         except Exception:
             pass
     try:
         subprocess.run([
             "powershell", "-NoProfile", "-Command",
-            r"Get-CimInstance Win32_Process | Where-Object { ($_.CommandLine -match 'Krolix Download Manager' -or $_.CommandLine -match 'DOWNLOAD MANAGER\\main\.py') } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
-        ], capture_output=True)
+            r"Get-CimInstance Win32_Process | Where-Object { $_.ProcessId -ne $PID -and $_.Name -match '^python' -and $_.CommandLine -match 'main\.py' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+        ], capture_output=True, timeout=10)
     except Exception:
         pass
 

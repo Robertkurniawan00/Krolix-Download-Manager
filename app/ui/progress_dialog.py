@@ -1,8 +1,9 @@
 import os
+import time
 from PyQt6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QLabel, QPushButton,
     QProgressBar, QGridLayout, QWidget, QTableWidget, QTableWidgetItem,
-    QHeaderView, QStackedWidget, QCheckBox, QSpinBox
+    QHeaderView, QStackedWidget, QCheckBox, QSpinBox, QSizePolicy
 )
 from PyQt6.QtGui import QIcon, QColor, QPainter, QBrush, QPen, QLinearGradient
 from PyQt6.QtCore import Qt, QTimer, QRectF
@@ -332,8 +333,11 @@ class DownloadProgressDialog(QDialog):
             font-size: 10px;
             font-weight: 600;
         """)
-        self.val_resume.setFixedWidth(42)
+        self.val_resume.setMinimumWidth(52)
+        self.val_resume.setMaximumWidth(120)
+        self.val_resume.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.val_resume.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.val_resume.adjustSize()
         grid.addWidget(self.val_resume, 5, 1)
 
         page_status_layout.addLayout(grid)
@@ -691,6 +695,10 @@ class DownloadProgressDialog(QDialog):
                     self.btn_pause.setText("Menyimpan...")
                     self.btn_pause.setEnabled(False)
                 else:
+                    if not getattr(self, "_live_start_ts", None):
+                        self._live_start_ts = time.monotonic()
+                    live_elapsed = max(0, int(time.monotonic() - self._live_start_ts))
+                    live_mins, live_secs = divmod(live_elapsed, 60)
                     self.lbl_title_text.setText(f"Merekam Siaran Langsung: {self.clean_filename} ({format_bytes(self.task.downloaded_bytes)})")
                     self.setWindowTitle(f"Merekam Live - {self.clean_filename}")
                     if self.progress_bar.maximum() != 0:
@@ -700,8 +708,19 @@ class DownloadProgressDialog(QDialog):
                     self.val_status.setStyleSheet("color: #f87171; font-family: 'JetBrains Mono', monospace; font-weight: 600; font-size: 11px;")
                     self.val_size.setText("Live Broadcast")
                     self.val_downloaded.setText(format_bytes(self.task.downloaded_bytes))
-                    self.val_eta.setText("Live (Merekam)")
+                    self.val_eta.setText(f"Live ({live_mins:02d}:{live_secs:02d})")
                     self.val_resume.setText("Live HLS")
+                    self.val_resume.setStyleSheet("""
+                        background-color: #2b1418;
+                        color: #fca5a5;
+                        border: 1px solid #7f1d1d;
+                        border-radius: 3px;
+                        padding: 1px 8px;
+                        font-family: 'JetBrains Mono', monospace;
+                        font-size: 10px;
+                        font-weight: 600;
+                    """)
+                    self.val_resume.adjustSize()
                     self.btn_pause.setEnabled(True)
                     self.btn_pause.setText("Selesai & Simpan")
                     self.btn_pause.setStyleSheet("""
@@ -749,6 +768,16 @@ class DownloadProgressDialog(QDialog):
                 """)
                 self.btn_cancel.setText("Close")
                 self.timer.stop()
+            elif self.task.status == DownloadStatus.ERROR:
+                err_msg = getattr(self.task, "error_message", None)
+                self.lbl_title_text.setText(f"{self.clean_filename}")
+                self.setWindowTitle(f"Gagal Merekam - {self.clean_filename}")
+                self.progress_bar.setRange(0, 100)
+                self.progress_bar.setValue(0)
+                self.val_status.setText(f"Error: {err_msg}" if err_msg else "Error")
+                self.val_status.setStyleSheet("color: #ef4444; font-weight: 600;")
+                self.val_downloaded.setText(format_bytes(self.task.downloaded_bytes))
+                self.val_eta.setText("Terhenti")
             else:
                 self.lbl_title_text.setText(f"{self.clean_filename}")
                 self.setWindowTitle(self.clean_filename)

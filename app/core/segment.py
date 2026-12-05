@@ -151,6 +151,15 @@ class SegmentWorker(threading.Thread):
             except Exception:
                 pass
 
+    def _interruptible_sleep(self, seconds: float) -> bool:
+        """Sleeps in short intervals, returning False immediately if paused or canceled."""
+        deadline = time.monotonic() + max(0.0, seconds)
+        while time.monotonic() < deadline:
+            if self.cancel_event.is_set() or not self.pause_event.is_set():
+                return False
+            time.sleep(min(0.1, max(0.01, deadline - time.monotonic())))
+        return not self.cancel_event.is_set() and self.pause_event.is_set()
+
     def _get_opener(self):
         handlers = []
         ssl_ctx = None
@@ -402,10 +411,17 @@ class SegmentWorker(threading.Thread):
                                 except Exception:
                                     pass
                             retries += 1
-                            time.sleep(1)
+                            if not self._interruptible_sleep(1.0):
+                                continue
                             continue
                     except Exception as res_err:
                         print(f"[SegmentWorker] Failed to auto-recover stream: {res_err}")
+
+                # HTTP 416 Range Not Satisfiable: treat completed segment cleanly if bytes exist
+                if isinstance(e, urllib.error.HTTPError) and e.code == 416 and self.segment.downloaded_bytes > 0:
+                    self.segment.status = "Completed"
+                    self.on_finished(self.segment.index, True, None)
+                    return
 
                 # Auto-recovery for DNS / URLError or domain migration
                 if (isinstance(e, urllib.error.URLError) or "11001" in str(e)) and retries < self.max_retries:
@@ -420,14 +436,24 @@ class SegmentWorker(threading.Thread):
                                 except Exception:
                                     pass
                             retries += 1
-                            time.sleep(1)
+                            self._interruptible_sleep(1.0)
                             continue
                     except Exception:
                         pass
 
+                # Transient rate limit / gateway errors: exponential backoff respecting Retry-After
+                wait_seconds = min(1.5 * (retries + 1), 6.0)
+                if isinstance(e, urllib.error.HTTPError) and e.code in (429, 500, 502, 503, 504):
+                    self.segment.status = f"Retry HTTP {e.code} ({retries + 1}/{self.max_retries})"
+                    retry_hdr = e.headers.get("Retry-After") if e.headers else None
+                    if retry_hdr and str(retry_hdr).strip().isdigit():
+                        wait_seconds = max(0.5, min(float(int(str(retry_hdr).strip())), 10.0))
+                    else:
+                        wait_seconds = min(1.5 * (2 ** retries), 10.0)
+
                 retries += 1
                 if retries <= self.max_retries:
-                    time.sleep(1.5 * retries)
+                    self._interruptible_sleep(wait_seconds)
                 else:
                     self.segment.status = "Error"
                     err_clean = str(e)

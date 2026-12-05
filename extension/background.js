@@ -1068,7 +1068,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           open_grabber: !!streamData.open_grabber,
           requestHeaders: sniffed
         });
-        sendResponse({ success: result });
+        sendResponse({
+          success: result,
+          error: result ? "" : (lastSendToZeroError || "Pastikan Krolix berjalan / terpasang di PC")
+        });
       } catch (err) {
         sendResponse({ success: false, error: err.message });
       }
@@ -1137,6 +1140,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
 // Debounce guard for sendToZero to prevent duplicate popups / multiple process spawns
 const _recentlyDispatchedUrls = new Map();
+let lastSendToZeroError = "";
 
 // Helper to communicate with Zero desktop application (with auto-launch & cookie forwarding)
 async function sendToZero(options) {
@@ -1271,6 +1275,7 @@ async function sendToZero(options) {
     });
 
     // Step 1: Fast HTTP attempt if Zero desktop app is already open
+    lastSendToZeroError = "";
     try {
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 3500);
@@ -1291,6 +1296,14 @@ async function sendToZero(options) {
         return true;
       }
 
+      if (response.status >= 400 && response.status < 500 && response.status !== 413) {
+        try {
+          const errJson = await response.json();
+          if (errJson && errJson.error) lastSendToZeroError = String(errJson.error);
+        } catch (_) {}
+        return false;
+      }
+
       // If desktop app responded with HTTP error (e.g. 413), retry with slimPayload over HTTP and DO NOT auto-launch duplicate exes
       const retryResp = await fetch(ZERO_API, {
         method: "POST",
@@ -1303,6 +1316,10 @@ async function sendToZero(options) {
       if (retryResp.ok) {
         return true;
       }
+      try {
+        const retryErr = await retryResp.json();
+        if (retryErr && retryErr.error) lastSendToZeroError = String(retryErr.error);
+      } catch (_) {}
       return false;
     } catch (httpErr) {
       console.log("[Krolix] Desktop app is offline or unreachable via HTTP. Trying auto-launch fallback...");

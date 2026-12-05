@@ -3602,6 +3602,37 @@ class HLSWorker(threading.Thread):
 
         return master_url, playlist_text, live_audio_url
 
+    def _try_recover_live_stream(
+        self,
+        bad_url: str,
+        live_audio_url: Optional[str],
+    ) -> Tuple[Optional[str], str, Optional[str]]:
+        """Refreshes expired live stream tokens or switches CDN edges during live capture."""
+        rec_u, rec_txt = self._recover_real_live_stream_url(bad_url)
+        if not rec_u:
+            fb = self._resolve_working_fallback_stream()
+            if fb and fb != bad_url and not self._is_ad_playlist_url(fb):
+                try:
+                    raw_b, eff_fb = self._fetch_url_with_info(fb, timeout=10, bypass_cache=True)
+                    txt_fb = raw_b.decode("utf-8", errors="ignore")
+                    if "#EXTM3U" in txt_fb and "#EXT-X-MOUFLON-ADVERT" not in txt_fb and not self._is_ad_playlist_url(eff_fb):
+                        rec_u, rec_txt = eff_fb, txt_fb
+                except Exception:
+                    pass
+        if not rec_u:
+            return None, "", live_audio_url
+
+        if any(d in rec_u.lower() for d in ("doppiocdn", "stripcdn", "stripchat")) and "pkey=" not in rec_u.lower():
+            sep = "&" if "?" in rec_u else "?"
+            rec_u = f"{rec_u}{sep}pkey=B0p93vi8Uj6AYyZb"
+
+        if "#EXT-X-STREAM-INF" in rec_txt:
+            rec_u, rec_txt, live_audio_url = self._resolve_live_master_playlist(rec_u, rec_txt, live_audio_url)
+
+        self.url = rec_u
+        self._update_task_url(rec_u)
+        return rec_u, rec_txt, live_audio_url
+
     def _run_as_live_stream(self) -> bool:
         """
         Production-Grade Continuous Live Stream Recorder with DPI-Bypass & Lossless MP4/WebM Remuxing.
@@ -3729,6 +3760,11 @@ class HLSWorker(threading.Thread):
                 empty_seg_batches = 0
                 is_first_poll = True
 
+                if self.segment_slots:
+                    self.segment_slots[0].status = "Menunggu siaran langsung..."
+                    for extra_slot in self.segment_slots[1:]:
+                        extra_slot.status = "Live Standby"
+
                 with open(raw_video_path, "wb") as f_video, open(concat_list_path, "w", encoding="utf-8") as f_concat:
                     f_audio = open(raw_audio_path, "wb") if live_audio_url else None
                     seen_audio_segments = set()
@@ -3756,16 +3792,12 @@ class HLSWorker(threading.Thread):
                                     if self.segment_slots:
                                         self.segment_slots[0].status = "Menunggu siaran langsung..."
                                     if self._is_ad_playlist_url(live_media_url) or ad_only_polls >= 3:
-                                        rec_u, rec_txt = self._recover_real_live_stream_url(live_media_url)
+                                        rec_u, rec_txt, live_audio_url = self._try_recover_live_stream(
+                                            live_media_url, live_audio_url
+                                        )
                                         if rec_u:
-                                            if "#EXT-X-STREAM-INF" in rec_txt:
-                                                rec_u, rec_txt, live_audio_url = self._resolve_live_master_playlist(
-                                                    rec_u, rec_txt, live_audio_url
-                                                )
                                             live_media_url = rec_u
                                             initial_playlist_text = rec_txt
-                                            self.url = rec_u
-                                            self._update_task_url(rec_u)
                                             seen_segments.clear()
                                             seen_order.clear()
                                             downloaded_inits.clear()
@@ -3901,9 +3933,13 @@ class HLSWorker(threading.Thread):
                                                 cur_cnt = self._completed_segments
 
                                             if self.segment_slots:
-                                                s_slot = self.segment_slots[(cur_cnt - 1) % len(self.segment_slots)]
-                                                s_slot.downloaded_bytes += len(seg_bytes)
-                                                s_slot.status = f"Live Seg #{cur_cnt}"
+                                                active_idx = (cur_cnt - 1) % len(self.segment_slots)
+                                                for idx, slot_item in enumerate(self.segment_slots):
+                                                    if idx == active_idx:
+                                                        slot_item.downloaded_bytes += len(seg_bytes)
+                                                        slot_item.status = f"Live Seg #{cur_cnt} (Active)"
+                                                    elif slot_item.status in ("Connecting...", "Menunggu siaran langsung...", "Connecting"):
+                                                        slot_item.status = "Live Standby"
 
                                             spd = self._calculate_rolling_speed(cur_dl)
                                             if self.on_progress:
@@ -3917,16 +3953,12 @@ class HLSWorker(threading.Thread):
                                     elif self._downloaded_bytes == 0:
                                         empty_seg_batches += 1
                                         if empty_seg_batches == 5:
-                                            rec_u, rec_txt = self._recover_real_live_stream_url(live_media_url)
+                                            rec_u, rec_txt, live_audio_url = self._try_recover_live_stream(
+                                                live_media_url, live_audio_url
+                                            )
                                             if rec_u:
-                                                if "#EXT-X-STREAM-INF" in rec_txt:
-                                                    rec_u, rec_txt, live_audio_url = self._resolve_live_master_playlist(
-                                                        rec_u, rec_txt, live_audio_url
-                                                    )
                                                 live_media_url = rec_u
                                                 initial_playlist_text = rec_txt
-                                                self.url = rec_u
-                                                self._update_task_url(rec_u)
                                                 seen_segments.clear()
                                                 seen_order.clear()
                                                 downloaded_inits.clear()
@@ -3974,11 +4006,29 @@ class HLSWorker(threading.Thread):
 
                             except Exception as e_poll:
                                 consecutive_errors += 1
-                                if consecutive_errors > 8:
+                                if self.segment_slots:
+                                    self.segment_slots[0].status = f"Reconnect ({consecutive_errors})..."
+                                if consecutive_errors in (2, 5, 8) and not self._should_stop_live():
+                                    print(f"[HLSWorker] Live poll error #{consecutive_errors} ({e_poll}); refreshing live URL / CDN edge...")
+                                    rec_u, rec_txt, live_audio_url = self._try_recover_live_stream(
+                                        live_media_url, live_audio_url
+                                    )
+                                    if rec_u:
+                                        live_media_url = rec_u
+                                        initial_playlist_text = rec_txt
+                                        seen_segments.clear()
+                                        seen_order.clear()
+                                        downloaded_inits.clear()
+                                        is_first_poll = True
+                                        consecutive_errors = 0
+                                        continue
+                                if consecutive_errors > 10:
                                     print(f"[HLSWorker] Live stream polling ended after {consecutive_errors} retries: {e_poll}")
+                                    if self._downloaded_bytes == 0 and not self._last_error:
+                                        self._last_error = f"Siaran terputus sebelum segmen berhasil direkam ({e_poll})."
                                     break
                                 elapsed = 0.0
-                                while elapsed < 1.0 and not self._should_stop_live():
+                                while elapsed < min(1.0 + consecutive_errors * 0.25, 2.5) and not self._should_stop_live():
                                     time.sleep(0.1)
                                     elapsed += 0.1
                     finally:

@@ -1571,7 +1571,7 @@ class DownloadEngine:
 
         donor_seg = None
         max_remaining = 0
-        min_split_threshold = int(1.5 * 1024 * 1024)  # 1.5 MB threshold
+        min_split_threshold = 1024 * 1024  # 1 MB threshold for dynamic work-stealing split
 
         for seg in task.segments:
             if seg.status in ("Downloading", "Receiving data") and seg.end_byte > 0:

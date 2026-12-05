@@ -345,6 +345,123 @@ console.log(JSON.stringify(out));
         self.assertEqual(res["durNaN"], "--:--")
         self.assertEqual(res["durOk"], "2:05")
 
+    def test_hls_worker_try_recover_live_stream_switches_edge_and_appends_pkey(self):
+        from app.core.hls_downloader import HLSWorker
+
+        worker = HLSWorker.__new__(HLSWorker)
+        worker.url = "https://b-hls-05.doppiocdn.media/hls/12345/12345.m3u8"
+        worker.headers = {"Referer": "https://stripchat.com/"}
+        worker._update_task_url = MagicMock()
+        worker._is_ad_playlist_url = lambda u: "/cpa/" in (u or "")
+        worker._resolve_working_fallback_stream = lambda: None
+        worker._recover_real_live_stream_url = lambda bad: (
+            "https://edge-hls.doppiocdn.com/hls/12345/12345_720p.m3u8",
+            "#EXTM3U\n#EXTINF:2.0,\nseg1.mp4\n",
+        )
+
+        rec_u, rec_txt, audio_u = worker._try_recover_live_stream(worker.url, None)
+        self.assertIsNotNone(rec_u)
+        self.assertIn("pkey=B0p93vi8Uj6AYyZb", rec_u)
+        self.assertIn("#EXTINF", rec_txt)
+        self.assertIsNone(audio_u)
+        self.assertEqual(worker.url, rec_u)
+        worker._update_task_url.assert_called_once_with(rec_u)
+
+    def test_progress_dialog_live_badge_not_clipped_to_42px(self):
+        from PyQt6.QtWidgets import QApplication
+        from app.core.models import DownloadTask, DownloadStatus
+        from app.ui.progress_dialog import DownloadProgressDialog
+
+        app = QApplication.instance() or QApplication([])
+        task = DownloadTask(
+            id="t-live-badge",
+            url="https://edge-hls.doppiocdn.com/hls/12345/12345.m3u8",
+            filename="Stripchat - Demo (Live).mp4",
+            save_path=os.path.join(tempfile.gettempdir(), "Stripchat_Demo.mp4"),
+            total_bytes=-1,
+            downloaded_bytes=2048,
+            status=DownloadStatus.DOWNLOADING,
+            headers={"is_live": "true", "is_hls": "true"},
+        )
+        engine = MagicMock()
+        engine.tasks = {task.id: task}
+        engine.speed_limiter = None
+        engine.task_speed_limiters = {}
+        engine.get_segment_progress.return_value = []
+        dlg = DownloadProgressDialog(task, engine)
+        try:
+            dlg._refresh_stats()
+            self.assertEqual(dlg.val_resume.text(), "Live HLS")
+            self.assertGreaterEqual(dlg.val_resume.minimumWidth(), 48)
+            self.assertGreater(dlg.val_resume.maximumWidth(), 42)
+            self.assertIn("Live (", dlg.val_eta.text())
+        finally:
+            dlg.timer.stop()
+            dlg.close()
+
+    def test_segment_worker_retries_http_429_and_completes(self):
+        import threading
+        from email.message import Message
+        from app.core.models import Segment
+        from app.core.segment import SegmentWorker
+
+        tmp_dir = tempfile.mkdtemp()
+        try:
+            target_file = os.path.join(tmp_dir, "out.bin")
+            seg = Segment(index=0, start_byte=0, end_byte=4, downloaded_bytes=0)
+            pause_ev = threading.Event()
+            pause_ev.set()
+            cancel_ev = threading.Event()
+            finished = []
+
+            class _Resp:
+                def __init__(self, payload: bytes):
+                    self.payload = payload
+                    self.headers = {"Content-Length": str(len(payload))}
+                    self._pos = 0
+                    self.fp = None
+
+                def read(self, n=-1):
+                    if self._pos >= len(self.payload):
+                        return b""
+                    chunk = self.payload[self._pos:self._pos + n] if n > 0 else self.payload[self._pos:]
+                    self._pos += len(chunk)
+                    return chunk
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *args):
+                    return False
+
+            hdrs = Message()
+            hdrs["Retry-After"] = "0"
+            err_429 = urllib.error.HTTPError("https://example.com/file.bin", 429, "Too Many Requests", hdrs, None)
+
+            opener = MagicMock()
+            opener.open.side_effect = [err_429, _Resp(b"hello")]
+
+            worker = SegmentWorker(
+                url="https://example.com/file.bin",
+                target_path=target_file,
+                segment=seg,
+                speed_limiter=None,
+                pause_event=pause_ev,
+                cancel_event=cancel_ev,
+                on_bytes_received=lambda n: None,
+                on_finished=lambda idx, ok, err: finished.append((idx, ok, err)),
+                max_retries=2,
+            )
+            worker._get_opener = lambda: opener
+            worker._interruptible_sleep = lambda s: True
+            worker.run()
+
+            self.assertEqual(finished, [(0, True, None)])
+            with open(target_file, "rb") as f:
+                self.assertEqual(f.read(), b"hello")
+        finally:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
